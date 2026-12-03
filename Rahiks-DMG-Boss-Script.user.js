@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rahik's DMG Boss Script
 // @namespace    rahiks-dmg-boss-script
-// @version      2.15.7
+// @version      2.15.9
 // @description  Boss damage automation for demonicscans.org: damage caps, phases, loot, gear/crystal switching, built-in Mob Looter and Player Level Tags. Icon docks into the game's quick-action column.
 // @author       Rahik
 // @match        https://demonicscans.org/*
@@ -6081,6 +6081,11 @@
         // Observer: clears refilling when MP visibly rose (matches reference's MP-detection model).
         function observeMp(){
             if(!state.refilling) { state.lastSeenMp = mp; return; }
+            // v2.15.8 - while a refill is in flight (_refillInFlight) the lock is released ONLY by the
+            // refill's own finally block, after the top-up check and the Lock Delay (same as the Cube
+            // script). Before, a partial MP rise here cleared the lock too early. The "MP rose" release
+            // below stays as a safety net for a stuck lock with no refill running.
+            if(_refillInFlight) { state.lastSeenMp = mp; return; }
             if(state.lastSeenMp >= 0 && mp > state.lastSeenMp){
                 const gain = mp - state.lastSeenMp;
                 log(`✓ MP rose by ${gain} (${state.lastSeenMp}→${mp}) — refill complete`);
@@ -8611,6 +8616,30 @@
     function gribbleSavePending(p){ try { localStorage.setItem(GRIBBLE_RESTORE_KEY, JSON.stringify(p)); } catch {} }
     function gribbleClearPending(){ try { localStorage.removeItem(GRIBBLE_RESTORE_KEY); } catch {} }
 
+    // v2.15.9 - GRIBBLE LEDGER. The dungeon page read that tells the bot "how much have I already
+    // dealt to this Gribble" can fail (network hiccup, page without the damage box). A failed read
+    // used to count as 0 damage, so a Gribble that was ALREADY over the cap got one more Slash on
+    // every pass (about every 30 s) and the total crept up to many millions. The server's own
+    // confirmed total from every Slash reply is now remembered per Gribble; a failed read can never
+    // push the known damage below it. Only the bot's own server-confirmed numbers go in here.
+    const GRIBBLE_LEDGER_KEY = 'rdb-gribble-ledger-v1';
+    function gribbleLedgerLoad(){ try { const o = JSON.parse(localStorage.getItem(GRIBBLE_LEDGER_KEY) || '{}'); return (o && typeof o === 'object') ? o : {}; } catch { return {}; } }
+    function gribbleLedgerKey(m){ return String(m.instanceId) + ':' + String(m.monsterId); }
+    function gribbleLedgerGet(m){ const e = gribbleLedgerLoad()[gribbleLedgerKey(m)]; return (e && Number.isFinite(e.t)) ? e.t : 0; }
+    function gribbleLedgerSet(m, total){
+        try {
+            if(!Number.isFinite(total) || total <= 0) return;
+            const L = gribbleLedgerLoad(), k = gribbleLedgerKey(m), now = Date.now();
+            if(L[k] && L[k].t > total) return;                       // never go backwards
+            L[k] = { t: total, at: now };
+            const keys = Object.keys(L);
+            if(keys.length > 300){                                     // keep it small: drop entries older than 3 days
+                keys.forEach(x => { if(!L[x] || now - (L[x].at || 0) > 3 * 86400000) delete L[x]; });
+            }
+            localStorage.setItem(GRIBBLE_LEDGER_KEY, JSON.stringify(L));
+        } catch {}
+    }
+
     // ---- scan every active dungeon for live Gribbles --------------------------------
     async function gribbleScan(){
         const out = [];
@@ -8743,6 +8772,8 @@
                 const gained = Math.max(0, total - prev);
                 hits++; gribbleState.runHits++; gribbleState.runDmg += gained;
                 gribbleState.curDealt = total;
+                gribbleLedgerSet(mob, total);   // v2.15.9 - remember the server-confirmed total
+                if(gained > cap * 2) diagOnce('gribble-bigslash', `? Gribbles: ONE Slash dealt ${fmtNum(gained)} - more than 2x the cap (${fmtNum(cap)}). With your gear on a Slash cannot be made smaller, so the first hit alone goes past the limit.`, 'warn');
                 if(j.stamina !== undefined) setStam(parseNum(j.stamina), 'server');
                 if(j.mp !== undefined) mp = parseNum(j.mp);
                 const hpAfter = j.retaliation?.user_hp_after; if(hpAfter !== undefined) hp = parseNum(hpAfter);
@@ -8791,7 +8822,9 @@
                 const cap = gribbleCap(), todo = [];
                 for(const m of mobs){
                     const d = await fetchDungeonBossUserDamage(m.instanceId, m.monsterId);
-                    m.dealt = Number.isFinite(d) ? d : 0;
+                    // v2.15.9 - a failed read is NOT "0 damage": never go below the server-confirmed total we already know
+                    m.dealt = Math.max(Number.isFinite(d) ? d : 0, gribbleLedgerGet(m));
+                    if(!Number.isFinite(d) && m.dealt > 0) diagOnce('gribble-ledger', '? Gribbles: could not read your damage on a Gribble - using the last server-confirmed total instead of 0 (no repeat hits).', 'info');
                     if(m.dealt < cap) todo.push(m);
                     if(!alive()) break;
                 }
