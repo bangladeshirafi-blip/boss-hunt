@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rahik's DMG Boss Script
 // @namespace    rahiks-dmg-boss-script
-// @version      2.15.9
+// @version      2.15.10
 // @description  Boss damage automation for demonicscans.org: damage caps, phases, loot, gear/crystal switching, built-in Mob Looter and Player Level Tags. Icon docks into the game's quick-action column.
 // @author       Rahik
 // @match        https://demonicscans.org/*
@@ -1015,7 +1015,7 @@
     //   LSP = damage needed for the Large Stamina Potion, FULL = damage needed for the Apple.
     // Fresh install: Full Loot on phase 1 only (as in v2.9.20) — tick the later phase too to damage both. A single mode saved by v2.9.16–21 is converted on the fly.
     function olySel(key){
-        const ok = v => (v === 'off' || v === 'lsp' || v === 'full' || v === 'mat') ? v : null;
+        const ok = v => (v === 'off' || v === 'lsp' || v === 'full' || v === 'mat' || v === 'custom') ? v : null;
         const sv = ((cfg && cfg.olyPhases) || {})[key];
         if(sv && (ok(sv.p1) || ok(sv.p3))){
             const r = { p1: ok(sv.p1) || 'off', p3: ok(sv.p3) || 'off' };
@@ -1029,10 +1029,20 @@
         if(OLY_GENERALS.some(g => g.key === key)) return { p1:'off', p3:'lsp' };   // v2.9.31 - Generals start on PHASE 2 / LSP 3b (phase 1 is left to the others)
         return { p1:'full', p3:'off' };
     }
+    // v2.15.10 - CUSTOM damage tile: you type the amount yourself (e.g. 28b). Phase 1 = the phase-1 target;
+    // later phase = EXTRA damage on top (like every other later-phase tile), so both ticked = P1 + extra.
+    function olyCustomAmt(rec, later){
+        const c = ((cfg && cfg.olyCustom) || {})[rec.key] || {};
+        const v = Number(later ? c.p3 : c.p1) || 0;
+        if(v > 0) return v;
+        const B = rec.boss;
+        return later ? (B.laterLsp || B.lsp) : B.lsp;
+    }
     function olyPhaseAmt(rec, sel, later){   // v2.9.28 - 'later' = the later phase (the Generals' phase 2 pays out at different damage than phase 1)
         const B = rec.boss;
         if(sel === 'full') return (later && B.laterApple) ? B.laterApple : B.apple;
         if(sel === 'lsp')  return (later && B.laterLsp)   ? B.laterLsp   : B.lsp;
+        if(sel === 'custom') return olyCustomAmt(rec, !!later);   // v2.15.10
         return sel === 'mat' ? olyMatCap(rec) : 0;
     }
     function olySkipP1(key){ return olySel(key).p1 === 'off'; }
@@ -1069,6 +1079,23 @@
         const d = olyDefaultCap(key);
         if(d != null && val === d) return;
         cfg.bossCaps[key] = val;
+    }
+    // v2.15.10 - SLASH ONLY (Olympus bosses, Generals and Heralds): when ticked on the card the bot attacks that boss with plain
+    // Slash (skill id 0, 1 stamina = the lowest damage) and never with a bigger skill. The cap is still respected: once the
+    // damage dealt reaches the cap the boss counts as capped and the bot moves on.
+    function olySlashOnly(boss){
+        try{
+            const m = (cfg && cfg.olySlash) || {};
+            if(!boss || !boss.nameLow) return false;
+            const rec = olyBossFor(boss.nameLow, +boss.gate || +cfg.gate || 0, +boss.wave || +cfg.wave || 0);
+            const k = rec ? rec.key : (olyHeraldFor(boss.nameLow) ? olyNorm(boss.nameLow) : null);
+            return !!(k && m[k]);
+        }catch(_){ return false; }
+    }
+    function slashOnlyGate(boss){
+        const cap = (boss && boss.cap) || 0, dealt = guardDealt(boss), remaining = Math.max(0, cap - dealt);
+        if(cap > 0 && remaining <= 0) return { allow:false, tier:null, reason:'already-capped', dealt, cap, remaining, pred:0 };
+        return { allow:true, tier:'SLASH', reason:'slash-only', dealt, cap, remaining, pred:minHit('SLASH') };
     }
 
     // ══════════════════════════════════════════════════════════
@@ -2734,6 +2761,8 @@
             duelEnabled:    true,
             duelP3Default:  0,          // 0 = phase 3 uses the boss's own cap
             duelP3Caps:     {},         // optional per-boss phase-3 target, keyed by target nameLow
+            olyCustom:      {},         // v2.15.10 - Olympus Custom damage tile: { key: { p1, p3 } }
+            olySlash:       {},         // v2.15.10 - Olympus boss/herald 'Slash only' attack: { key: true }
             duelRetryMin:   10,         // minutes to wait after a lost duel before trying again
             // v2.9.14 — ONE extra-damage timer per dungeon boss (server time).
             // bossSchedule: { bossNameLow: { enabled, mode:'global'|'custom', time:'HH:MM', amount } }
@@ -6448,7 +6477,7 @@
         try{
             const sch = {};
             Object.keys(cfg.bossSchedule || {}).forEach(k => { const si = scheduleInfo(k); sch[k] = (si && si.active) ? si.extra : 0; });
-            return JSON.stringify([cfg.bossCaps, cfg.laterCaps, cfg.olyMode, cfg.duelP3Caps, cfg.olyPhases, cfg.olyMatCaps, cfg.defaultBossCap, sch]);
+            return JSON.stringify([cfg.bossCaps, cfg.laterCaps, cfg.olyMode, cfg.duelP3Caps, cfg.olyPhases, cfg.olyMatCaps, cfg.olyCustom, cfg.olySlash, cfg.defaultBossCap, sch]);
         }catch(_){ return ''; }
     }
     function capsChanged(key, why, render){
@@ -8047,9 +8076,10 @@
         // ---------- 4) SLASH stage with in-call stamina ladder ----------
         // v2.15.0 — per-boss auto-tier and Smart controls were removed. Rahik's global
         // Smart downgrade and exact-fit cap protection remain the sole tier selectors.
-        const _desired = clampTier(cfg.smartDowngrade ? pickTierByCap(boss) : pickTier(remaining, boss.cap));
+        const _slashOnly = olySlashOnly(boss);   // v2.15.10 - Olympus 'Slash only' option
+        const _desired = _slashOnly ? 'SLASH' : clampTier(cfg.smartDowngrade ? pickTierByCap(boss) : pickTier(remaining, boss.cap));
         // v2.0.3 — exact-fit gate. Only refuses when the boss is already server-confirmed capped.
-        const _gate = pickTierUnderCap(boss, _desired);
+        const _gate = _slashOnly ? slashOnlyGate(boss) : pickTierUnderCap(boss, _desired);
         if(!_gate.allow){
             if(_gate.reason === 'overshoot-exceeds-ceiling'){
                 // v2.8.0 — NOT actually capped: there's real remaining headroom, we're just
@@ -12485,6 +12515,9 @@
                     ? `Later phase <b>+${fmtAmount(a3)}</b> ${sel.p1 !== 'off' ? `→ total target <b>${fmtAmount(tabCap)}</b> (${fmtAmount(a1)} + ${fmtAmount(a3)})` : `· target <b>${fmtAmount(tabCap)}</b>`}`
                     : `Phase 1 target <b>${fmtAmount(tabCap)}</b>`;
                 infoTxt = lead + (left === null ? ' · not engaged' : (left > 0 ? ` · <b>${fmtAmount(left)}</b> still to go` : ' · <b style="color:#4ade80">target reached</b>'));
+                // v2.15.10 - the P3 box is the TOTAL on the boss (phase 1 counts). Same number as the P1 cap = nothing more to deal.
+                if(tab === 3 && sel.p1 !== 'off' && p1Cap > 0 && tabCap > 0 && tabCap <= p1Cap)
+                    infoTxt += ` · <b style="color:#fbbf24">⚠ not above the P1 cap (${fmtAmount(p1Cap)}) — P3 total counts phase 1 too, so nothing more will be dealt. Use the Custom box (+extra) or type a bigger total.</b>`;
             }
             let prog = '';
             if(!tabSkipped && dl !== null && tabCap > 0){
@@ -12506,14 +12539,19 @@
         const tile = (ph, v, ic, t, sub, amt) => { const on = (ph === 1 ? sel.p1 : sel.p3) === v;
             return `<button type="button" class="rdb-oly-mode ${on ? 'on' : ''}" data-oly-sel-btn data-key="${esc(key)}" data-ph="${ph}" data-sel="${v}" role="checkbox" aria-checked="${on}" title="${on ? 'Tick again to turn this phase OFF' : 'Tick to damage this phase'}"><span class="mk"></span><span class="ic">${ic}</span><span class="tx"><b>${t}</b><small>${sub}</small></span><span class="amt">${amt}</span></button>`; };
         const laterLsp = B.laterLsp || B.lsp, laterT2 = B.laterApple || B.apple;
+        const customRow = ph => `<div class="rdb-boss-cap rdb-oly-customcap" style="display:flex;gap:6px;align-items:center;grid-column:1/-1;width:100%" title="${ph === 1 ? 'Your own phase-1 damage target (e.g. 28b). Typing a number ticks the Custom tile.' : 'Your own EXTRA damage for the later phase (e.g. 28b). Total target = phase 1 target + this when phase 1 is on.'}"><span>\u270F\uFE0F Custom ${ph === 1 ? 'P1' : 'P' + LP}${ph === 1 ? '' : ' +'}</span><input type="text" class="rdb-cap-input" data-olycustom="${esc(key)}" data-ph="${ph}" value="${esc(fmtAmount(olyCustomAmt(rec, ph === 3)))}" inputmode="decimal" spellcheck="false" placeholder="e.g. 28b" style="flex:1 1 auto;min-width:0"></div>`;
         const modes = `<div class="rdb-oly-grp">PHASE 1</div>`
             + (rec.gen ? '' : tile(1, 'full', T2.ic, T2.t, 'Phase 1', `P1 · ${fmtAmount(B.apple)}`))
             + tile(1, 'lsp',  '🧪', 'LSP Loot',  'Phase 1', `P1 · ${fmtAmount(B.lsp)}`)
             + (rec.gen ? '' : tile(1, 'mat',  '💎', 'Materials', 'Phase 1', `P1 · ${fmtAmount(B.mat)}`))
+            + tile(1, 'custom', '\u270F\uFE0F', 'Custom', 'Phase 1', `P1 · ${fmtAmount(olyCustomAmt(rec, false))}`)
+            + customRow(1)
             + `<div class="rdb-oly-grp">LATER PHASE</div>`
             + tile(3, 'full', T2.ic, T2.t, 'Later phase', `P${LP} · +${fmtAmount(laterT2)}`)
             + tile(3, 'lsp',  '🧪', 'LSP Loot',  'Later phase', `P${LP} · +${fmtAmount(laterLsp)}`)
-            + (rec.gen ? '' : tile(3, 'mat',  '💎', 'Materials', 'Later phase', `P3 · +${fmtAmount(B.mat)}`));
+            + (rec.gen ? '' : tile(3, 'mat',  '💎', 'Materials', 'Later phase', `P3 · +${fmtAmount(B.mat)}`))
+            + tile(3, 'custom', '\u270F\uFE0F', 'Custom', 'Later phase', `P${LP} · +${fmtAmount(olyCustomAmt(rec, true))}`)
+            + customRow(3);
         const tabs = [1, 3].map(p => `<span class="rdb-oly-tab ${shown.includes(p) ? 'on' : ''}" style="cursor:default" title="${p === 1 ? 'Phase 1' : 'Later phase (phase 3)'}: ${shown.includes(p) ? 'ticked - the bot damages it' : 'OFF'}">${p === 1 ? 'Phase 1' : 'Phase ' + LP}${shown.includes(p) ? '' : ' off'}</span>`).join('');
         return `
             <div class="rdb-boss-row rdb-oly-card" data-theme="olympus" data-bname="${esc((rec.gname + ' ' + B.name).toLowerCase())}" data-bsel="${o.checked ? 1 : 0}" data-balive="${alive ? 1 : 0}">
@@ -12712,7 +12750,7 @@
         }));
         list.querySelectorAll('button[data-oly-sel-btn]').forEach(btn => btn.addEventListener('click', () => {   // v2.9.22 — phases are independent ticks
             const k = btn.dataset.key, ph = btn.dataset.ph === '3' ? 'p3' : 'p1', v = btn.dataset.sel;
-            if(!k || !(v === 'lsp' || v === 'full' || v === 'mat')) return;
+            if(!k || !(v === 'lsp' || v === 'full' || v === 'mat' || v === 'custom')) return;
             const cur = olySel(k);
             const nv = cur[ph] === v ? 'off' : v;                    // clicking the active tile switches that phase off
             if(!cfg.olyPhases) cfg.olyPhases = {};
@@ -12755,6 +12793,40 @@
                 saveCfg();
                 try{ capsChanged(k, 'materials cap ' + fmtAmount(val), false); }catch(_){}   // v2.15.4
                 try{ log(`💎 ${rec.gname}: materials cap ${fmtAmount(old)} → ${fmtAmount(val)} (Lv ${olyLevel() || '?'})`, 'info'); }catch{}
+                renderBossList();
+            };
+            inp.addEventListener('change', commit);
+            inp.addEventListener('keydown', ev => { if(ev.key === 'Enter'){ ev.preventDefault(); inp.blur(); } });
+        });
+        list.querySelectorAll('input[data-slashonly]').forEach(cb => cb.addEventListener('change', () => {   // v2.15.10
+            const k = cb.dataset.slashonly; if(!k) return;
+            if(!cfg.olySlash) cfg.olySlash = {};
+            if(cb.checked) cfg.olySlash[k] = true; else delete cfg.olySlash[k];
+            saveCfg();
+            try{ capsChanged(k, 'slash only ' + (cb.checked ? 'ON' : 'OFF'), false); }catch(_){}
+            try{ log(`🗡 ${k.split(',')[0]}: Slash only ${cb.checked ? 'ON — plain Slash (1 stamina) for every hit' : 'OFF — normal skill choice'}`, 'info'); }catch{}
+        }));
+        list.querySelectorAll('input[data-olycustom]').forEach(inp => {   // v2.15.10 - custom damage amount per phase
+            const commit = () => {
+                const k = inp.dataset.olycustom, rec = olyBossFor(k); if(!rec) return;
+                const ph = inp.dataset.ph === '3' ? 'p3' : 'p1';
+                const cur = olyCustomAmt(rec, ph === 'p3');
+                const val = parseAmount(inp.value, cur);
+                if(!(val > 0)){ inp.value = fmtAmount(cur); return; }
+                const sl = olySel(k);
+                const stored = Number(((cfg.olyCustom || {})[k] || {})[ph]) || 0;
+                if(stored === val && sl[ph] === 'custom'){ inp.value = fmtAmount(val); return; }   // unchanged
+                if(!cfg.olyCustom) cfg.olyCustom = {};
+                cfg.olyCustom[k] = Object.assign({}, cfg.olyCustom[k], { [ph]: val });
+                if(!cfg.olyPhases) cfg.olyPhases = {};
+                cfg.olyPhases[k] = { p1: sl.p1, p3: sl.p3, [ph]: 'custom' };   // typing a number ticks the Custom tile of that phase
+                if(cfg.olyMode) delete cfg.olyMode[k];
+                if(ph === 'p1' && cfg.bossCaps) delete cfg.bossCaps[k];         // the new custom amount becomes the P1 cap
+                if(cfg.duelP3Caps) delete cfg.duelP3Caps[k];                   // ...and the P3 total follows (P1 + extra)
+                olyTab[k] = ph === 'p3' ? 3 : 1;
+                saveCfg();
+                try{ capsChanged(k, 'custom ' + ph + ' ' + fmtAmount(val), false); }catch(_){}
+                try{ log(`✏️ ${k.split(',')[0]}: custom ${ph === 'p3' ? 'later phase +' : 'phase 1 '}${fmtAmount(val)}`, 'info'); }catch{}
                 renderBossList();
             };
             inp.addEventListener('change', commit);
@@ -13014,6 +13086,12 @@
                         <option value="">↩ no fallback set after damage</option>
                         ${presets.map(p => `<option value="${escapeHtml(p.id)}" ${(cfg.bossFallbackMap||{})[r.nameLow]===p.id?'selected':''}>↩ ${p.quick ? '' : '🎽 '}${escapeHtml(p.name)}</option>`).join('')}
                    </select></div>`;
+            }
+            // v2.15.10 - Olympus boss / General / Herald cards: 'Slash only' = plain Slash (1 stamina, lowest damage) for every hit
+            if(_olyRec || _heraldRec){
+                const _sk = _olyRec ? _olyRec.key : olyNorm(r.nameLow);
+                const _son = !!((cfg.olySlash || {})[_sk]);
+                _pickerBlock += `<label class="rdb-gear-line rdb-slash-line" style="display:flex;gap:6px;align-items:center;cursor:pointer" title="ON = the bot hits ${escapeHtml(r.label)} with plain Slash only (1 stamina, the lowest damage) and never a bigger skill. The damage cap is still respected."><input type="checkbox" data-slashonly="${escapeHtml(_sk)}" ${_son ? 'checked' : ''}><span>🗡 Slash only <small style="opacity:.7">(1 stamina · lowest dmg)</small></span></label>`;
             }
             // v2.9.33 - Olympus boss/herald cards: the set picker sits right under the element + counter chips
             const extraContent = _olyRec ? `${schedHtml}${removeBtn}` : `${_heraldHint}${_heraldCtr}${_heraldRec ? _pickerBlock : ''}${schedHtml}${_heraldRec ? '' : _pickerBlock}${removeBtn}`;
