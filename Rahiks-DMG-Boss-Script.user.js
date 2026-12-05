@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rahik's DMG Boss Script
 // @namespace    rahiks-dmg-boss-script
-// @version      2.15.10
+// @version      2.15.11
 // @description  Boss damage automation for demonicscans.org: damage caps, phases, loot, gear/crystal switching, built-in Mob Looter and Player Level Tags. Icon docks into the game's quick-action column.
 // @author       Rahik
 // @match        https://demonicscans.org/*
@@ -37,7 +37,7 @@
     // ══════════════════════════════════════════════════════════
     // VERSION
     // ══════════════════════════════════════════════════════════
-    const SCRIPT_VERSION = '2.13.3';
+    const SCRIPT_VERSION = '2.15.11';
 
     // ══════════════════════════════════════════════════════════
     // ENDPOINTS
@@ -1078,6 +1078,10 @@
         if(cfg.bossCaps[key] != null) return;
         const d = olyDefaultCap(key);
         if(d != null && val === d) return;
+        // v2.15.11 - HERALD FIX: the herald default depends on your level (2b below Lv 10,000, 3b from it). If the panel was drawn
+        // before the level was read it showed 2b, and this bulk save froze that 2b as a "custom" cap, so it never became 3b. A value
+        // equal to EITHER level default is never stored here - the cap keeps following your level. (Typing a value yourself still sticks.)
+        try{ const _hr = olyHeraldFor(key); if(_hr && (val === _hr.herald.lsp || val === _hr.herald.lspHi)) return; }catch(_){}
         cfg.bossCaps[key] = val;
     }
     // v2.15.10 - SLASH ONLY (Olympus bosses, Generals and Heralds): when ticked on the card the bot attacks that boss with plain
@@ -3304,6 +3308,16 @@
                 if(merged.olyImgs){ delete merged.olyImgs[OLDK]; delete merged.olyImgs[NEWK]; }   // the learned pictures were stored under the swapped phases
                 merged.bossNames = merged.bossNames || {}; merged.bossNames[NEWK] = 'Khaal The Abomination Prince'; delete merged.bossNames[OLDK];
                 merged.cfgVersion = 33;
+            }
+            if((parsed.cfgVersion|0) < 34){   // v2.15.11 - heralds: drop a saved cap that is just the 2b/3b level default, so it follows your level again
+                merged.bossCaps = merged.bossCaps || {};
+                try{
+                    for(const o of OLYMPUS){
+                        const k = o.heraldKey, v = Number(merged.bossCaps[k]);
+                        if(k && v > 0 && (v === o.herald.lsp || v === o.herald.lspHi)) delete merged.bossCaps[k];
+                    }
+                }catch(_){}
+                merged.cfgVersion = 34;
             }
             if(!merged.olyPhases) merged.olyPhases = {};
             if(!merged.laterCaps) merged.laterCaps = {};
