@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rahik's DMG Boss Script
 // @namespace    rahiks-dmg-boss-script
-// @version      2.15.11
+// @version      2.15.12
 // @description  Boss damage automation for demonicscans.org: damage caps, phases, loot, gear/crystal switching, built-in Mob Looter and Player Level Tags. Icon docks into the game's quick-action column.
 // @author       Rahik
 // @match        https://demonicscans.org/*
@@ -37,7 +37,7 @@
     // ══════════════════════════════════════════════════════════
     // VERSION
     // ══════════════════════════════════════════════════════════
-    const SCRIPT_VERSION = '2.15.11';
+    const SCRIPT_VERSION = '2.15.12';
 
     // ══════════════════════════════════════════════════════════
     // ENDPOINTS
@@ -3698,6 +3698,10 @@
                     if(it.why !== 'capped') return;
                     const _c = it.boss.cap || 0, _d = it.boss.userDmg || 0;
                     if(!(_c > 0 && _d < _c)) return;
+                    // v2.15.12 - only revive a capped boss when the cap actually ROSE since it was marked done.
+                    // Before, a stale saved 'dealt' (e.g. 221M while the server said 4.77B) re-queued the same
+                    // capped boss forever (the endless General Skarn loop).
+                    if(Number.isFinite(it.doneCap) && !(_c > it.doneCap)) return;
                     it.status = 'waiting'; it.why = '';
                     say('\uD83D\uDD01 ' + nm(it.boss) + ' - cap is now ' + fmtNum(_c) + ' (above the ' + fmtNum(_d) + ' dealt) - back in the queue');
                     _dg('waiting', 'effective cap is now above the damage dealt - back in the queue');
@@ -3740,7 +3744,9 @@
         }
         function done(key, why){
             const it = find(key); if(!it) return;
-            it.status = 'done'; it.why = why || ''; save();
+            it.status = 'done'; it.why = why || '';
+            if(why === 'capped') it.doneCap = it.boss.cap || 0;   // v2.15.12 - cap at the moment it was capped
+            save();
             say('✔ ' + nm(it.boss) + ' done (' + (why || 'finished') + ') - ' + q.items.filter(o => o.status === 'done').length + '/' + q.items.length + ' of the queue');
             finishIfUsedUp();
         }
@@ -3764,13 +3770,15 @@
             }
         }
         // keep the saved copy of the active boss current (damage, cap, phase) so a refresh resumes from real numbers
-        function sync(b){
+        function sync(b, force){
             try {
+                if(!q) load();
                 if(!q || !b) return;
-                const it = find(keyOf(b)); if(!it) return;
+                // v2.15.12 - fall back to the active queue key (a renamed phase card can change the key fields)
+                const it = find(keyOf(b)) || (_qActiveKey ? find(_qActiveKey) : null); if(!it) return;
                 const t = it.boss;
                 t.userDmg = b.userDmg; t.userDmgKnown = b.userDmgKnown; t.cap = b.cap; t.isP3 = b.isP3; if(b.name) t.name = b.name;
-                if(Date.now() - _lastSaveAt > 2000) save();
+                if(force || Date.now() - _lastSaveAt > 2000) save();
             } catch(_){}
         }
         function isLive(){
@@ -4716,62 +4724,147 @@
     // reconciles the difference. Simpler and self-healing (a missed transition
     // just gets caught on the next tick) instead of another thing every future
     // activeBoss=null site has to remember.
-    let _gearState = { targetBossKey: null, appliedPresetId: null, busy: false };
-    // v2.9.1 — FIX: this used to (a) treat a caught revert error as "fine, moving
-    // on" and immediately wipe _gearState + start equipping the NEW preset over
-    // whatever gear state we couldn't actually confirm was reverted, and (b) log
-    // "Switched gear to X" the instant applyGearDiff's calls didn't throw, with
-    // no check that the server actually agreed. Both could leave the previous
-    // boss's gear equipped while the log claimed something else was live. Now:
-    // revert and apply are each gated on applyGearDiff's server-verified result,
-    // and if either isn't confirmed, _gearState is left as-is so the next tick
-    // retries instead of drifting forward on unconfirmed state.
-    async function ensureGearForActiveBoss(){
+    // v2.15.12 - SMART GEAR SWITCHING (rewritten)
+    //  * OPT-IN: nothing is ever swapped unless "Enable per-boss gear switching" is ticked. Unticked = the
+    //    bot fights every boss in whatever you are wearing.
+    //  * A boss with "no gear switch" picked is fought in whatever is on right now (nothing is touched).
+    //  * Next boss uses the SAME set -> nothing is touched (no revert + re-equip of the same items).
+    //  * Next boss uses a DIFFERENT set -> straight to it (no detour through your own set in between).
+    //  * Your own set (what you wore before the bot's FIRST swap) is remembered across page refreshes and
+    //    goes back on only when the bot runs out of bosses (idle) or you press Stop.
+    //  * What the bot has put on is saved in localStorage, so a refresh never makes it forget it swapped
+    //    (the old in-memory state was the reason it could not go back to your set before the change).
+    const GEAR_STATE_KEY = 'rahik_bdb_v1_gear_state';
+    function _loadGearState(){
+        try {
+            const o = JSON.parse(localStorage.getItem(GEAR_STATE_KEY) || 'null');
+            if(o) return { targetBossKey: o.targetBossKey || null, appliedPresetId: o.appliedPresetId || null, busy: false };
+        } catch(_){}
+        return { targetBossKey: null, appliedPresetId: null, busy: false };
+    }
+    function _saveGearState(){
+        try { localStorage.setItem(GEAR_STATE_KEY, JSON.stringify({ targetBossKey: _gearState.targetBossKey, appliedPresetId: _gearState.appliedPresetId, at: Date.now() })); } catch(_){}
+    }
+    let _gearState = _loadGearState();
+
+    // Quick Sets: the bot cannot see inside one cheaply, so it remembers which items a Quick Set put on the
+    // last time it was applied, and skips re-applying it when exactly those items are already worn.
+    const QS_SNAP_KEY = 'rahik_bdb_v1_qs_snaps';
+    function _qsSnapAll(){ try { return JSON.parse(localStorage.getItem(QS_SNAP_KEY) || '{}') || {}; } catch(_){ return {}; } }
+    function _qsSnapGet(id){ const s = _qsSnapAll()[String(id)]; return (s && typeof s === 'object') ? s : null; }
+    function _qsSnapSet(id, slots){ try { const m = _qsSnapAll(); m[String(id)] = slots; localStorage.setItem(QS_SNAP_KEY, JSON.stringify(m)); } catch(_){} }
+    // true when the given Gear Setup (captured set or Quick Set) is exactly what is worn right now
+    async function gearAlreadyOn(preset){
+        try {
+            if(!preset) return false;
+            const cur = scanEquippedSnapshot(await fetchInventoryDoc());
+            if(!Object.keys(cur).length) return false;
+            if(preset.quick){
+                const s = _qsSnapGet(preset.id || ('qs:' + preset.quick));
+                return !!(s && Object.keys(s).length && gearSlotsEqual(cur, s));
+            }
+            return !!(preset.slots && Object.keys(preset.slots).length && gearSlotsEqual(cur, preset.slots));
+        } catch(_){ return false; }
+    }
+    // apply a Quick Set and remember the items it put on
+    async function qsApplyRemember(preset){
+        await qsApply(preset.quick);
+        try {
+            const s = scanEquippedSnapshot(await fetchInventoryDoc());
+            if(Object.keys(s).length) _qsSnapSet(preset.id || ('qs:' + preset.quick), s);
+        } catch(_){}
+        return true;
+    }
+    // equip a captured Gear Setup (server-verified). -> true when it is on
+    async function equipCapturedPreset(preset, forName){
+        const doc = await fetchInventoryDoc();
+        const catalog = scanEquipmentCatalog(doc);
+        const current = scanEquippedSnapshot(doc);
+        if(gearSlotsEqual(current, preset.slots)){
+            log(`🎽 Already wearing "<b>${esc(preset.name)}</b>" for <b>${esc(forName)}</b> - nothing to switch.`);
+            return true;
+        }
+        const { missing, verified, mismatches, errors } = await applyGearDiff(preset.slots, current, catalog);
+        if(verified){
+            log(`🎽 Switched gear to "<b>${esc(preset.name)}</b>" for <b>${esc(forName)}</b>, confirmed by server${missing.length ? ` (missing: ${missing.map(esc).join(', ')})` : ''}.`);
+            return true;
+        }
+        log(`⚠️ Gear Presets: switch to "<b>${esc(preset.name)}</b>" NOT confirmed by server (${mismatches.length} slot(s) still mismatched${errors.length ? `, ${errors.length} call error(s)` : ''}) - will retry.`, 'warn');
+        return false;
+    }
+
+    // opts.revert = true -> allowed to put your own set back (only the idle path asks for this; Stop
+    // calls revertToBaseline itself). The 1-second tick and the per-attack check never revert.
+    async function ensureGearForActiveBoss(opts){
+        const wantRevert = !!(opts && opts.revert);
         if(_gearState.busy) return false;
-        const key = (cfg.gearSwitchEnabled && activeBoss) ? activeBoss.nameLow : null;
-        const presetId = (key && cfg.gearSwitchEnabled) ? (cfg.bossGearMap||{})[key] || null : null;
-        if(key === _gearState.targetBossKey && presetId === _gearState.appliedPresetId) return true; // nothing changed
+        const enabled = !!cfg.gearSwitchEnabled;
+        const key = activeBoss ? activeBoss.nameLow : null;
+        const presetId = (enabled && key) ? ((cfg.bossGearMap || {})[key] || null) : null;
+        const preset = presetId ? gearPresetById(presetId) : null;
+        const prevKey = _gearState.targetBossKey;
+
+        // 1) no boss right now
+        if(!key){
+            if(!wantRevert) return true;   // between two bosses: never swap back and forth
+            const _fb = prevKey ? fallbackPresetFor(prevKey) : null;
+            if(!_gearState.appliedPresetId && !_fb) return true;   // the bot has not changed anything
+            _gearState.busy = true;
+            try {
+                const ok = await revertToBaseline('Gear Presets', prevKey);
+                if(!ok) return false;
+                _gearState.targetBossKey = null; _gearState.appliedPresetId = null; _saveGearState();
+                return true;
+            } catch(e){
+                log(`⚠️ Gear Presets: switch back failed (${e.message})`, 'warn');
+                return false;
+            } finally { _gearState.busy = false; }
+        }
+
+        // 2) this boss has no set picked (or switching is OFF):
+        //    if the bot previously swapped gear for another boss, put your normal/initial (or that boss's fallback)
+        //    set back on so this boss is fought in your normal gear. Otherwise touch nothing.
+        if(!preset){
+            const _fb = (enabled && prevKey && prevKey !== key) ? fallbackPresetFor(prevKey) : null;
+            if(_gearState.appliedPresetId || _fb){
+                _gearState.busy = true;
+                try {
+                    const ok = await revertToBaseline('Gear Presets', prevKey);
+                    if(!ok) return false;
+                    _gearState.targetBossKey = key; _gearState.appliedPresetId = null; _saveGearState();
+                    return true;
+                } catch(e){
+                    log(`⚠️ Gear Presets: switch back failed (${e.message})`, 'warn');
+                    return false;
+                } finally { _gearState.busy = false; }
+            }
+            if(_gearState.targetBossKey !== key){ _gearState.targetBossKey = key; _saveGearState(); }
+            return true;
+        }
+
+        // 3) the set this boss wants is the one the bot already put on: nothing to do
+        if(String(presetId) === String(_gearState.appliedPresetId)){
+            if(_gearState.targetBossKey !== key){ _gearState.targetBossKey = key; _saveGearState(); }
+            return true;
+        }
+
+        // 4) a different set: go straight to it (your own set stays remembered for the end)
         _gearState.busy = true;
         try {
-            // v2.9.7 — Revert first if we'd switched gear for whatever was active before: switches
-            // to the manually picked "Switch back to" Gear Setup (Snapshot removed — nothing is
-            // captured or restored from what you happened to be wearing).
-            const _prevKey = _gearState.targetBossKey;
-            const _fbKey = (_prevKey && _prevKey !== key) ? _prevKey : null;   // v2.13.2 - the boss we just finished
-            if(_gearState.appliedPresetId || (_fbKey && fallbackPresetFor(_fbKey))){
-                const reverted = await revertToBaseline('Gear Presets', _fbKey);
-                if(!reverted){
-                    _gearState.busy = false;
-                    return false; // don't touch the new target until the old gear is confirmed off
+            if(!_gearState.appliedPresetId) await captureInitialSet();   // only before the bot's FIRST swap
+            const forName = activeBoss?.name || key;
+            if(preset.quick){
+                if(await gearAlreadyOn(preset)){
+                    log(`🎽 Already wearing Quick Set "<b>${esc(preset.name)}</b>" for <b>${esc(forName)}</b> - nothing to switch.`);
+                } else {
+                    await qsApplyRemember(preset);
+                    log(`🎽 Switched gear to Quick Set "<b>${esc(preset.name)}</b>" for <b>${esc(forName)}</b>.`);
                 }
+            } else {
+                const ok = await equipCapturedPreset(preset, forName);
+                if(!ok) return false;   // state untouched -> the next check retries
             }
-            _gearState = { targetBossKey: key, appliedPresetId: null, busy: true };
-            // Then apply the new target's preset, if any.
-            if(presetId && gearPresetById(presetId)) await captureInitialSet();   // v2.9.34
-            if(presetId){
-                const preset = gearPresetById(presetId);
-                if(preset && preset.quick){   // v2.9.33 - game Quick Set: the server swaps the whole set (gear + crystals) itself
-                    await qsApply(preset.quick);
-                    log(`🎽 Switched gear to Quick Set "<b>${esc(preset.name)}</b>" for <b>${esc(activeBoss?.name||key)}</b>.`);
-                    _gearState.appliedPresetId = presetId;
-                } else if(preset){
-                    const doc = await fetchInventoryDoc();
-                    const catalog = scanEquipmentCatalog(doc);
-                    const current = scanEquippedSnapshot(doc);
-                    let verified = true, missing = [], mismatches = [], errors = [];
-                    if(!gearSlotsEqual(current, preset.slots)){
-                        ({ missing, verified, mismatches, errors } = await applyGearDiff(preset.slots, current, catalog));
-                    }
-                    if(verified){
-                        log(`🎽 Switched gear to "<b>${esc(preset.name)}</b>" for <b>${esc(activeBoss?.name||key)}</b>, confirmed by server${missing.length ? ` (missing: ${missing.map(esc).join(', ')})` : ''}.`);
-                        _gearState.appliedPresetId = presetId;
-                    } else {
-                        log(`⚠️ Gear Presets: switch to "<b>${esc(preset.name)}</b>" NOT confirmed by server (${mismatches.length} slot(s) still mismatched${errors.length ? `, ${errors.length} call error(s)` : ''}) — will retry.`, 'warn');
-                        // appliedPresetId stays null → next tick retries this switch.
-                        return false;
-                    }
-                }
-            }
+            _gearState.targetBossKey = key; _gearState.appliedPresetId = presetId; _saveGearState();
             return true;
         } catch(e){
             log(`⚠️ Gear Presets: switch failed (${e.message})`, 'warn');
@@ -5302,7 +5395,23 @@
     // ever switched back to.
     // v2.9.34 - the set you were wearing BEFORE the bot's first boss switch. Put back afterwards unless
     // you picked a "Switch back to" set in Settings (that choice wins).
-    let _initialSet = null;
+    // v2.15.12 - persisted across page refreshes so the bot ALWAYS remembers what you were wearing
+    // before its first boss swap and can reliably put it back even after a reload.
+    const INITIAL_SET_KEY = 'rahik_bdb_v1_initial_set';
+    function _loadInitialSet(){
+        try {
+            const o = JSON.parse(localStorage.getItem(INITIAL_SET_KEY) || 'null');
+            if(o && o.slots && Object.keys(o.slots).length) return o;
+        } catch(_){}
+        return null;
+    }
+    function _saveInitialSet(v){
+        try {
+            if(v) localStorage.setItem(INITIAL_SET_KEY, JSON.stringify(v));
+            else localStorage.removeItem(INITIAL_SET_KEY);
+        } catch(_){}
+    }
+    let _initialSet = _loadInitialSet();
     async function captureInitialSet(){
         if(_initialSet) return;
         if(cfg.baselineSnapshotEnabled === false) return;
@@ -5313,8 +5422,9 @@
             if(!Object.keys(slots).length) return;
             let crystals = [];
             try{ crystals = await snapshotEquippedCrystals(); }catch{}
-            _initialSet = { slots, crystals: Array.isArray(crystals) ? crystals : [], label: 'your previous set', quick: 0 };
-            log(`📌 Remembered your current set (${Object.keys(slots).length} item(s)${_initialSet.crystals.length ? `, ${_initialSet.crystals.length} crystal(s)` : ''}) - it goes back on after the boss.`, 'info');
+            _initialSet = { slots, crystals: Array.isArray(crystals) ? crystals : [], label: 'your previous set', quick: 0, isInitial: true };
+            _saveInitialSet(_initialSet);
+            log(`📌 Remembered your current set (${Object.keys(slots).length} item(s)${_initialSet.crystals.length ? `, ${_initialSet.crystals.length} crystal(s)` : ''}) - it goes back on when done.`, 'info');
         }catch(e){ log(`⚠️ Could not remember your current set (${esc(e.message)})`, 'warn'); }
     }
     // v2.13.2 - per-boss FALLBACK set: the Gear Setup (or Quick Set) chosen on an Olympus boss / herald card.
@@ -5350,7 +5460,16 @@
         try {
             log(`↩️ ${label}: reverting to ${target.label}…`);
             if(target.quick){   // v2.9.33 - "Switch back to" is a game Quick Set
-                try{ await qsApply(target.quick); log(`🎽 ${label}: back to ${target.label}.`); return true; }
+                try{
+                    const _qp = { id: 'qs:' + target.quick, quick: target.quick, name: target.label };
+                    if(await gearAlreadyOn(_qp)){
+                        log(`🎽 ${label}: already wearing ${target.label} - nothing to revert.`);
+                    } else {
+                        await qsApplyRemember(_qp);
+                        log(`🎽 ${label}: back to ${target.label}.`);
+                    }
+                    return true;
+                }
                 catch(e){ log(`⚠️ ${label}: Quick Set revert failed (${e.message}) - retrying before the next attack.`, 'warn'); return false; }
             }
             // 1) GEAR first — fully awaited and re-read from the server.
@@ -5365,6 +5484,8 @@
                         return false;
                     }
                     log(`🎽 ${label}: gear back to ${target.label}, confirmed by server${missing.length ? ` (missing: ${missing.map(esc).join(', ')})` : ''}.`);
+                } else {
+                    log(`🎽 ${label}: already wearing ${target.label} - nothing to revert.`);
                 }
             } catch(e){
                 log(`⚠️ ${label}: gear revert failed (${e.message}) — retrying before the next attack.`, 'warn');
@@ -5375,7 +5496,7 @@
             const cRes = await reconcileCrystalsForGearSetup({ name: target.label, crystals: target.crystals });
             if(!cRes.ok) return false; // reconcileCrystalsForGearSetup already logged the reason
             if(cRes.changed) log(`💎 ${label}: crystals back to ${target.label}, confirmed by server.`);
-            if(target === _initialSet) _initialSet = null;   // v2.9.34 - restored, forget it
+            if(target === _initialSet || target.isInitial){ _initialSet = null; _saveInitialSet(null); }   // v2.15.12 - restored, clear persisted snapshot
             return true;
         } finally { _baselineBusy = false; }
     }
@@ -5431,97 +5552,122 @@
     // Returns true when it's safe to attack this cycle, false when the Gear
     // Setup transition is still unresolved (a switch just happened elsewhere, or
     // crystal state couldn't be read reliably) — callers must NOT attack on false.
-    let _profileState = { targetBossKey: null, gearPresetId: null, busy: false };
-    async function ensureBossProfileActive(boss){
+    const PROFILE_STATE_KEY = 'rahik_bdb_v1_profile_state';
+    function _loadProfileState(){
+        try {
+            const o = JSON.parse(localStorage.getItem(PROFILE_STATE_KEY) || 'null');
+            if(o) return { targetBossKey: o.targetBossKey || null, gearPresetId: o.gearPresetId || null, busy: false };
+        } catch(_){}
+        return { targetBossKey: null, gearPresetId: null, busy: false };
+    }
+    function _saveProfileState(){
+        try { localStorage.setItem(PROFILE_STATE_KEY, JSON.stringify({ targetBossKey: _profileState.targetBossKey, gearPresetId: _profileState.gearPresetId, at: Date.now() })); } catch(_){}
+    }
+    let _profileState = _loadProfileState();
+    async function ensureBossProfileActive(boss, opts){
         if(!cfg.bossProfilesEnabled) return true; // old ensureGearForActiveBoss tick still covers plain gear-preset users
         if(_profileState.busy) return false;
+        const wantRevert = !!(opts && opts.revert);
         const key     = boss ? boss.nameLow : null;
         const profile = key ? getBossProfile(key) : null;
         const gearId  = profile ? (profile.gearPresetId || null) : null;
+        const _prevPKey = _profileState.targetBossKey;
 
-        if(key === _profileState.targetBossKey && gearId === _profileState.gearPresetId) return true; // nothing to switch
+        // 1) no boss right now -> only revert when going idle (opts.revert === true), never between two bosses
+        if(!key){
+            if(!wantRevert) return true;
+            const _fb = _prevPKey ? fallbackPresetFor(_prevPKey) : null;
+            if(!_profileState.gearPresetId && !_fb) return true;
+            _profileState.busy = true;
+            try {
+                const reverted = await revertToBaseline('Boss Profile', _prevPKey);
+                if(!reverted) return false;
+                _profileState = { targetBossKey: null, gearPresetId: null, busy: false };
+                _saveProfileState();
+                return true;
+            } catch(e){
+                log(`⚠️ Boss Profile: switch back failed (${e.message})`, 'warn');
+                return false;
+            } finally { _profileState.busy = false; }
+        }
 
+        // 2) same Gear Setup already applied (e.g. mini & boss share the same setup) -> zero swaps!
+        if(gearId && String(gearId) === String(_profileState.gearPresetId)){
+            if(_profileState.targetBossKey !== key){ _profileState.targetBossKey = key; _saveProfileState(); }
+            return true;
+        }
+
+        // 3) this boss has no Gear Setup assigned -> revert if previous boss swapped gear, otherwise touch nothing
+        if(!gearId){
+            const _fbPKey = (_prevPKey && _prevPKey !== key) ? _prevPKey : null;
+            if(_profileState.gearPresetId || (_fbPKey && fallbackPresetFor(_fbPKey))){
+                _profileState.busy = true;
+                try {
+                    const reverted = await revertToBaseline('Boss Profile', _fbPKey);
+                    if(!reverted) return false;
+                    _profileState = { targetBossKey: key, gearPresetId: null, busy: false };
+                    _saveProfileState();
+                    return true;
+                } catch(e){
+                    log(`⚠️ Boss Profile: switch back failed (${e.message})`, 'warn');
+                    return false;
+                } finally { _profileState.busy = false; }
+            }
+            if(_profileState.targetBossKey !== key){ _profileState.targetBossKey = key; _saveProfileState(); }
+            return true;
+        }
+
+        // 4) different Gear Setup -> switch directly to it (remembering your initial set only before the FIRST swap)
         _profileState.busy = true;
         try {
-            // 1) Equipment — revert previous Gear Setup (if any), then apply the new one.
-            //    Sequenced first and fully awaited so crystals never socket mid-swap.
-            //
-            // v2.9.1 — FIX: a caught revert error, or an equip/unequip call that didn't
-            // throw but simply didn't take server-side, used to be logged as "reverted"/
-            // "switched" regardless and the function carried straight on to crystals —
-            // meaning the boss could get attacked wearing the WRONG gear (old gear still
-            // on, or new gear half-applied) while the log claimed success. Both steps are
-            // now gated on applyGearDiff's server-verified result: unless the server
-            // confirms the gear actually matches, `safe` goes false and we stop before
-            // touching crystals or clearing _profileState, so the caller won't attack and
-            // the next cycle retries from the same (still-accurate) state.
-            // v2.9.7 — revert to the manually picked "Switch back to" Gear Setup (Snapshot
-            // removed — nothing is captured or restored from what you happened to be wearing).
             let safe = true;
-            const _prevPKey = _profileState.targetBossKey;
-            const _fbPKey = (_prevPKey && _prevPKey !== key) ? _prevPKey : null;   // v2.13.2 - the boss we just finished
-            if(_profileState.gearPresetId || (_fbPKey && fallbackPresetFor(_fbPKey))){
-                const reverted = await revertToBaseline('Boss Profile', _fbPKey);
-                if(!reverted){
-                    // not server-confirmed — stop before touching the new boss's
-                    // gear/crystals; the next cycle retries from the same state.
-                    safe = false;
-                }
-            }
-            if(safe && gearId && gearPresetById(gearId)) await captureInitialSet();   // v2.9.34
-            if(safe && gearId){
-                const preset = gearPresetById(gearId);
-                if(preset && preset.quick){   // v2.9.33 - game Quick Set
-                    try{ await qsApply(preset.quick); log(`🎽 Boss Profile "<b>${esc(boss.name)}</b>": switched to Quick Set "<b>${esc(preset.name)}</b>".`); }
-                    catch(e){ log(`⚠️ Boss Profile "<b>${esc(boss.name)}</b>": Quick Set switch failed (${e.message}).`, 'warn'); safe = false; }
-                } else if(preset){
-                    const doc = await fetchInventoryDoc();
-                    const catalog = scanEquipmentCatalog(doc);
-                    const current = scanEquippedSnapshot(doc);
-                    let verified = true, missing = [], mismatches = [], errors = [];
-                    if(!gearSlotsEqual(current, preset.slots)){
-                        ({ missing, verified, mismatches, errors } = await applyGearDiff(preset.slots, current, catalog));
+            const preset = gearPresetById(gearId);
+            if(!_profileState.gearPresetId && preset) await captureInitialSet();   // v2.15.12 - persisted initial set
+            if(preset && preset.quick){   // v2.9.33 - game Quick Set
+                try{
+                    if(await gearAlreadyOn(preset)){
+                        log(`🎽 Boss Profile "<b>${esc(boss.name)}</b>": already wearing Quick Set "<b>${esc(preset.name)}</b>" - nothing to switch.`);
+                    } else {
+                        await qsApplyRemember(preset);
+                        log(`🎽 Boss Profile "<b>${esc(boss.name)}</b>": switched to Quick Set "<b>${esc(preset.name)}</b>".`);
                     }
+                }
+                catch(e){ log(`⚠️ Boss Profile "<b>${esc(boss.name)}</b>": Quick Set switch failed (${e.message}).`, 'warn'); safe = false; }
+            } else if(preset){
+                const doc = await fetchInventoryDoc();
+                const catalog = scanEquipmentCatalog(doc);
+                const current = scanEquippedSnapshot(doc);
+                let verified = true, missing = [], mismatches = [], errors = [];
+                if(!gearSlotsEqual(current, preset.slots)){
+                    ({ missing, verified, mismatches, errors } = await applyGearDiff(preset.slots, current, catalog));
                     if(verified){
                         log(`🎽 Boss Profile "<b>${esc(boss.name)}</b>": switched gear to "<b>${esc(preset.name)}</b>", confirmed by server${missing.length ? ` (missing: ${missing.map(esc).join(', ')})` : ''}.`);
                     } else {
                         log(`⚠️ Boss Profile "<b>${esc(boss.name)}</b>": gear switch to "<b>${esc(preset.name)}</b>" NOT confirmed by server (${mismatches.length} slot(s) still mismatched${errors.length ? `, ${errors.length} call error(s)` : ''}) — skipping crystals this cycle; will retry.`, 'warn');
                         safe = false;
                     }
-
-                    // 2) Crystals SAVED INSIDE this same Gear Setup — only after gear has
-                    //    been server-CONFIRMED (not just attempted), so the diff below
-                    //    reflects whatever gear is actually equipped right now. Setups
-                    //    captured before v2.10.0 simply have no .crystals array — skip
-                    //    silently rather than treating that as an error.
-                    //    reconcileCrystalsForGearSetup does a true current-vs-target diff
-                    //    (fetches+parses power_crystals.php) instead of blindly re-issuing
-                    //    every crystal, and now re-reads power_crystals.php a second time
-                    //    after sending its calls to confirm the swap actually landed.
-                    //    ok:false means either the current state couldn't be read reliably,
-                    //    or the post-swap state still doesn't match — either way nothing
-                    //    should be trusted and we must not attack yet.
-                    if(safe && preset.crystals && preset.crystals.length){
-                        const cRes = await reconcileCrystalsForGearSetup(preset);
-                        if(!cRes.ok){
-                            safe = false;
-                        } else if(cRes.changed){
-                            log(`💎 Boss Profile "<b>${esc(boss.name)}</b>": crystals reconciled to match "<b>${esc(preset.name)}</b>", confirmed by server.`);
-                        }
-                    }
                 } else {
-                    log(`⚠️ Boss Profile "<b>${esc(boss.name)}</b>": Gear Setup no longer exists — skipping equipment/crystal switch.`, 'warn');
-                    safe = false;
+                    log(`🎽 Boss Profile "<b>${esc(boss.name)}</b>": already wearing "<b>${esc(preset.name)}</b>" - nothing to switch.`);
                 }
+
+                if(safe && preset.crystals && preset.crystals.length){
+                    const cRes = await reconcileCrystalsForGearSetup(preset);
+                    if(!cRes.ok){
+                        safe = false;
+                    } else if(cRes.changed){
+                        log(`💎 Boss Profile "<b>${esc(boss.name)}</b>": crystals reconciled to match "<b>${esc(preset.name)}</b>", confirmed by server.`);
+                    }
+                }
+            } else {
+                log(`⚠️ Boss Profile "<b>${esc(boss.name)}</b>": Gear Setup no longer exists — skipping equipment/crystal switch.`, 'warn');
+                safe = false;
             }
 
             if(safe){
                 _profileState = { targetBossKey: key, gearPresetId: gearId, busy: false };
+                _saveProfileState();
                 return true;
             }
-            // Leave _profileState's targetBossKey/gearPresetId as they were so the
-            // next cycle retries the still-unresolved switch instead of attacking
-            // against a state we couldn't confirm.
             _profileState.busy = false;
             return false;
         } catch(e){
@@ -8686,7 +8832,7 @@
 
     // ---- scan every active dungeon for live Gribbles --------------------------------
     async function gribbleScan(){
-        const out = [];
+        const out = [], seen = new Set();
         const instanceIds = [];
         const fromPage = resolveInstanceId();
         if(fromPage) instanceIds.push(String(fromPage));
@@ -8717,7 +8863,8 @@
                         if(hpDiv){ const m = hpDiv.textContent.replace(/,/g,'').match(/(\d+)\s*\/\s*(\d+)/); if(m && parseInt(m[1],10) <= 0) return; }
                         const img = card.querySelector('img');
                         if(img && img.src && gribbleState.img !== img.src) gribbleState.img = img.src;
-                        out.push({ kind:'dungeon', monsterId: dm[1], instanceId: String(inst), locId, locationId: locId, name });
+                        const uniq = String(inst) + ':' + String(dm[1]);
+                        if(!seen.has(uniq)){ seen.add(uniq); out.push({ kind:'dungeon', monsterId: dm[1], instanceId: String(inst), locId, locationId: locId, name }); }
                     });
                 } catch(_){}
             }
@@ -8792,11 +8939,23 @@
     async function gribbleSlashMob(mob, cap, alive){
         gribbleState.cur = mob.name; gribbleState.curCap = cap;
         await joinSideMobBattle(mob, { force:false });
+        // v2.15.12 - if the pre-scan damage read failed (e.g. before joining), re-read AFTER joining before swinging
+        if(!mob.dealtKnown){
+            const d2 = await fetchDungeonBossUserDamage(mob.instanceId, mob.monsterId);
+            if(Number.isFinite(d2)){
+                mob.dealt = Math.max(mob.dealt || 0, d2);
+                mob.dealtKnown = true;
+                if(mob.dealt > 0) gribbleLedgerSet(mob, mob.dealt);
+            } else {
+                log(`⚠️ ${esc(mob.name)} #${esc(mob.monsterId)}: could not confirm current damage from server — skipping to avoid overshooting ${fmtNum(cap)}.`, 'warn');
+                return 'error';
+            }
+        }
         let total = mob.dealt || 0, errs = 0, stuck = 0, hits = 0;
         gribbleState.curDealt = total;
         while(alive()){
             if(total >= cap){ log(`🏁 <b style="color:#7CE0FF">${esc(mob.name)}</b> #${esc(mob.monsterId)} reached cap (${fmtNum(total)} / ${fmtNum(cap)})`, 'info'); return 'capped'; }
-            if(stamConfirmed && stam < GRIBBLE_SKILL.cost){ log('⚡ Gribbles: out of stamina — putting your gear back on (no potions spent on Gribbles).', 'warn'); return 'stamina'; }
+            if(stamConfirmed && stam < GRIBBLE_SKILL.cost){ log('⚡ Gribbles: out of stamina (no potions spent on Gribbles).', 'warn'); return 'stamina'; }
             const _hpTrip = Math.max((maxHp > 0) ? Math.ceil(maxHp * (cfg.hpThresholdPct||0) / 100) : 0, (cfg.hpThreshold > 100) ? cfg.hpThreshold : 0);
             if(cfg.hpPotEnabled && hp >= 0 && _hpTrip > 0 && hp <= _hpTrip){ await useHpPot(); }
             await paceWait(cfg.minActionGapMs);
@@ -8813,11 +8972,20 @@
                 const reported = parseNum(j.totaldmgdealt ?? 0), hit = parseNum(j.damage ?? 0);
                 const prev = total;
                 total = (reported >= prev) ? reported : prev + Math.max(hit, reported);
-                const gained = Math.max(0, total - prev);
+                let gained = Math.max(0, total - prev);
+                // v2.15.12 - if the reply omitted totaldmgdealt/damage (gained === 0), DO NOT blindly slash
+                // 6 times and overshoot to 4M+: immediately read the real server total from the battle page!
+                if(gained <= 0){
+                    const fresh = await fetchDungeonBossUserDamage(mob.instanceId, mob.monsterId);
+                    if(Number.isFinite(fresh) && fresh > total){
+                        total = fresh;
+                        gained = Math.max(0, total - prev);
+                    }
+                }
                 hits++; gribbleState.runHits++; gribbleState.runDmg += gained;
                 gribbleState.curDealt = total;
-                gribbleLedgerSet(mob, total);   // v2.15.9 - remember the server-confirmed total
-                if(gained > cap * 2) diagOnce('gribble-bigslash', `? Gribbles: ONE Slash dealt ${fmtNum(gained)} - more than 2x the cap (${fmtNum(cap)}). With your gear on a Slash cannot be made smaller, so the first hit alone goes past the limit.`, 'warn');
+                if(total > 0) gribbleLedgerSet(mob, total);   // v2.15.9 - remember the server-confirmed total
+                if(gained > cap * 2) diagOnce('gribble-bigslash', `⚠️ Gribbles: ONE Slash dealt ${fmtNum(gained)} (above ${fmtNum(cap)} cap).`, 'warn');
                 if(j.stamina !== undefined) setStam(parseNum(j.stamina), 'server');
                 if(j.mp !== undefined) mp = parseNum(j.mp);
                 const hpAfter = j.retaliation?.user_hp_after; if(hpAfter !== undefined) hp = parseNum(hpAfter);
@@ -8825,7 +8993,8 @@
                 if(hits % 50 === 1) log(`🗡 <b style="color:#9be15d">${esc(mob.name)}</b> #${esc(mob.monsterId)} · Slash · +${fmtNum(gained)} · total <b style="color:#FFC857">${fmtNum(total)}</b> / ${fmtNum(cap)}`);
                 const hpVal = j.hp && j.hp.value !== undefined ? parseNum(j.hp.value) : null;
                 if(hpVal !== null && hpVal <= 0){ log(`💀 ${esc(mob.name)} #${esc(mob.monsterId)} defeated.`, 'info'); return 'dead'; }
-                if(stuck >= 6){ log(`⚠️ ${esc(mob.name)} #${esc(mob.monsterId)}: 6 slashes with no damage — skipping it.`, 'warn'); return 'stuck'; }
+                if(total >= cap){ log(`🏁 <b style="color:#7CE0FF">${esc(mob.name)}</b> #${esc(mob.monsterId)} reached cap (${fmtNum(total)} / ${fmtNum(cap)})`, 'info'); return 'capped'; }
+                if(stuck >= 2){ log(`⚠️ ${esc(mob.name)} #${esc(mob.monsterId)}: server did not report damage after 2 slashes — stopping early to prevent overshooting ${fmtNum(cap)}.`, 'warn'); return 'stuck'; }
                 continue;
             }
             const msg = String(j.message || j.error || '');
@@ -8866,9 +9035,12 @@
                 const cap = gribbleCap(), todo = [];
                 for(const m of mobs){
                     const d = await fetchDungeonBossUserDamage(m.instanceId, m.monsterId);
-                    // v2.15.9 - a failed read is NOT "0 damage": never go below the server-confirmed total we already know
-                    m.dealt = Math.max(Number.isFinite(d) ? d : 0, gribbleLedgerGet(m));
-                    if(!Number.isFinite(d) && m.dealt > 0) diagOnce('gribble-ledger', '? Gribbles: could not read your damage on a Gribble - using the last server-confirmed total instead of 0 (no repeat hits).', 'info');
+                    const led = gribbleLedgerGet(m);
+                    // v2.15.12 - track whether damage was actually confirmed from the server (or ledger)
+                    m.dealt = Math.max(Number.isFinite(d) ? d : 0, led);
+                    m.dealtKnown = Number.isFinite(d) || led >= cap;
+                    if(Number.isFinite(d) && d > 0) gribbleLedgerSet(m, d);
+                    if(!Number.isFinite(d) && led > 0) diagOnce('gribble-ledger', 'ℹ️ Gribbles: could not read your damage on a Gribble - using the last server-confirmed total instead of 0 (no repeat hits).', 'info');
                     if(m.dealt < cap) todo.push(m);
                     if(!alive()) break;
                 }
@@ -8881,7 +9053,7 @@
                     gribbleState.nextScanAt = Date.now() + 60_000;
                     gribbleState.last = 'no stamina for Gribbles right now';
                 } else {
-                    log(`👺 <b>Gribbles</b>: ${todo.length} to hit (cap ${fmtNum(cap)} each) — Slash only, your gear stays ON (no set change).`, 'info');
+                    log(`👺 <b>Gribbles</b>: ${todo.length} to hit (cap ${fmtNum(cap)} each) — 1-stamina Slash only, your gear stays ON.`, 'info');
                     try { await afPauseIfNeeded(); } catch {}
                     gribbleState.gear = 'on';
                     gribbleState.phase = 'slashing';
@@ -9121,8 +9293,8 @@
                 // Profiles only), and restores crystals as well as gear.
                 if(cfg.bossProfilesEnabled || cfg.gearSwitchEnabled){
                     try {
-                        if(cfg.bossProfilesEnabled) await ensureBossProfileActive(null);
-                        else await ensureGearForActiveBoss();
+                        if(cfg.bossProfilesEnabled) await ensureBossProfileActive(null, { revert: true });
+                        else await ensureGearForActiveBoss({ revert: true });
                     } catch(e){ log(`⚠️ Idle revert to your normal loadout failed (${e.message}) — will retry.`, 'warn'); }
                 }
                 if(running){
@@ -9198,6 +9370,7 @@
                     boss.cap = dungeonPhaseCap(boss.nameLow, fresh.name || boss.name) || fresh.cap || boss.cap;
                     const rem = Math.max(0, (boss.cap||0) - guardDealt(boss));
                     log(`🧪 confirm-cap (dungeon): ${known ? 'server says' : 'server unknown, local'} ${fmtNum(guardDealt(boss))}/${fmtNum(boss.cap||0)} (rem=${fmtNum(rem)})`);
+                    try { BossQueue.sync(boss, true); } catch(_){}   // v2.15.12 - queue copy gets the server number NOW (before activeBoss is cleared)
                     return rem <= 0;
                 } catch(e){ log(`⚠️ confirm-cap (dungeon) failed: ${e.message} — keeping boss`); return false; }
             }
@@ -9231,6 +9404,11 @@
                 // Sync local userDmg with server truth so future picks are accurate.
                 boss.userDmg = fresh.userDmg || boss.userDmg;
                 boss.cap     = _capUse       || boss.cap;
+                // v2.15.12 - BUGFIX (endless re-queue of a capped boss): the queue's saved copy of this boss
+                // only synced every 2s and never after activeBoss was cleared, so it kept the OLD dealt
+                // (e.g. 221M) while the server said 4.77B -> "cap is now 4B (above the 221M dealt) - back in
+                // the queue" over and over. Write the server number into the queue right here.
+                try { BossQueue.sync(boss, true); } catch(_){}
                 return rem <= 0;
             } catch(e){
                 log(`⚠️ confirm-cap failed: ${e.message} — keeping boss`);
@@ -9314,10 +9492,11 @@
             const remaining = Math.max(0, (activeBoss.cap||0) - guardDealt(activeBoss));
             if(remaining <= 0){
                 // v1.7.5 — confirm with server before declaring the boss capped.
-                const ok = await confirmCapped(activeBoss);
+                const _cb = activeBoss;   // v2.15.12 - the boss we are confirming (activeBoss can be swapped during the await)
+                const ok = await confirmCapped(_cb);
                 if(ok){
-                    log(`✅ <b style="color:#7f7">${activeBoss.name}</b> capped — next`);
-                    diagOnce('target', `✅ TARGET CAPPED → ${activeBoss.name}`, 'info');
+                    log(`✅ <b style="color:#7f7">${_cb.name}</b> capped — next`);
+                    diagOnce('target', `✅ TARGET CAPPED → ${_cb.name}`, 'info');
                     activeBoss = null; saveActive(); resetAttackState();
                     cleared = true; exitLog('capped-confirmed'); break;
                 } else {
@@ -9332,8 +9511,12 @@
             // unresolved (e.g. crystal state couldn't be read reliably this cycle), so
             // we skip attacking entirely rather than firing on an unconfirmed setup.
             let _profileSafe = true;
-            try { _profileSafe = await ensureBossProfileActive(activeBoss); }
-            catch(e){ log(`⚠️ Boss Profile: switch failed (${e.message})`, 'warn'); _profileSafe = false; }
+            try {
+                _profileSafe = cfg.bossProfilesEnabled
+                    ? await ensureBossProfileActive(activeBoss)
+                    : (cfg.gearSwitchEnabled ? await ensureGearForActiveBoss() : true);
+            }
+            catch(e){ log(`⚠️ Gear switch failed (${e.message})`, 'warn'); _profileSafe = false; }
             // v2.9.5 — diagnostics: report the existing verification result only when
             // the boss or the outcome changes (never once per attack).
             if(cfg.bossProfilesEnabled){
@@ -9526,16 +9709,11 @@
         // the runCycle re-entry below: an unconfirmed revert reschedules on a
         // short backoff rather than letting the next boss's detection proceed on
         // unsettled gear/crystals.
-        let revertOk = true;
-        if(cleared && (cfg.bossProfilesEnabled || cfg.gearSwitchEnabled)){
-            try {
-                revertOk = cfg.bossProfilesEnabled
-                    ? (await ensureBossProfileActive(null)) !== false
-                    : (await ensureGearForActiveBoss()) !== false;
-            } catch(e){ log(`⚠️ Revert to your normal loadout failed (${e.message}) — will retry.`, 'warn'); revertOk = false; }
-            if(myToken !== cycleToken || !running) return;
-            if(!revertOk) log('🔁 Revert not confirmed by the server yet — holding the next cycle briefly and retrying.', 'warn');
-        }
+        // v2.15.12 - DO NOT revert immediately after every boss! The next runCycle() either:
+        //   * locks the next boss -> if it uses the SAME gear setup, zero swaps happen; if it uses a
+        //     DIFFERENT setup, we swap straight to it; if it has no setup, we revert to your initial set;
+        //   * or finds no bosses left (idle) -> reverts to your initial / "Switch back to" set.
+        const revertOk = true;
 
         // v2.11.0 - looting is done by the built-in Mob Looter (no loot pass inside the bot any more)
         if(myToken !== cycleToken || !running) return;
@@ -9630,7 +9808,13 @@
         // Setup, and only if a boss's Gear Setup is actually applied right now. With nothing
         // applied (or no return Gear Setup chosen) Stop leaves your gear completely alone.
         if(_gearState.appliedPresetId || _profileState.gearPresetId){
-            revertToBaseline('stop', _profileState.targetBossKey || _gearState.targetBossKey).catch(()=>{});
+            const _stopKey = _profileState.targetBossKey || _gearState.targetBossKey;
+            revertToBaseline('stop', _stopKey).then(ok => {
+                if(ok){
+                    _gearState.targetBossKey = null; _gearState.appliedPresetId = null; _saveGearState();
+                    _profileState.targetBossKey = null; _profileState.gearPresetId = null; _saveProfileState();
+                }
+            }).catch(()=>{});
         }
         // v2.9.43 — never leave the Gribble run's gear off after Stop
         if(!_gribbleBusy && gribbleHasPending()){ gribbleRestore('Gribbles (stop)').catch(()=>{}); }
@@ -11244,6 +11428,7 @@
                     </div>
                     ${rdbTutHtml()}
                     <div id="rdb-gribble-card"></div>
+                    <div class="rdb-row" style="margin:4px 0 6px;"><label style="cursor:pointer;" title="Leave unchecked to fight every boss in your current equipment. Check to pick per-boss gear setups.">🎽 Enable per-boss gear switching <small style="opacity:.65">(optional)</small></label><input type="checkbox" id="rdb-gear-enabled-bosses" ${cfg.gearSwitchEnabled?'checked':''}></div>
                     <div id="rdb-boss-list"></div>
                     <div id="rdb-boss-empty" style="display:none;">No bosses match this filter.</div>
                 </div>
@@ -11360,13 +11545,13 @@
                     </div>
                 </div>
                 <div class="rdb-section">
-                    <h4>🎽 Gear Setups (v2.10.0)</h4>
-                    <div class="rdb-hint"><b>[!]</b> Equip the gear you want in-game, tap Capture below, then assign the saved setup to a boss.</div>
+                    <h4>🎽 Gear Setups (v2.15.12)</h4>
+                    <div class="rdb-hint"><b>[!]</b> Optional — leave unchecked to fight every boss in your current setup. Check to show per-boss gear pickers.</div>
                     <div class="rdb-row"><label>Enable per-boss gear switching</label><input type="checkbox" id="rdb-gear-enabled" ${cfg.gearSwitchEnabled?'checked':''}></div>
-                    <div class="rdb-row"><label>Switch back after each boss</label><input type="checkbox" id="rdb-baseline-enabled" ${cfg.baselineSnapshotEnabled!==false?'checked':''}></div>
+                    <div class="rdb-row"><label>Switch back when done (idle / stop / no-switch boss)</label><input type="checkbox" id="rdb-baseline-enabled" ${cfg.baselineSnapshotEnabled!==false?'checked':''}></div>
                     <div class="rdb-row"><label>Switch back to (optional)</label><select id="rdb-default-preset" style="max-width:170px;"></select></div>
                     <div class="rdb-row" style="color:var(--rdb-heading);font-size:11px;line-height:1.4;">
-                        <b>Switch back after each boss</b> (v2.9.7) — gear and crystals are only ever touched for a boss that has a setup assigned. As soon as that boss is capped, killed, dropped, or you press Stop, the bot switches to the Gear Setup picked in <b>Switch back to</b> above — gear first, then crystals, each confirmed with the server before the next attack. Nothing about what you were wearing before the boss is ever remembered or restored — pick a Gear Setup above to return to; with nothing picked, this boss's gear is simply left on. Turn this off to swap for the boss and stay on it regardless of what's picked above.
+                        <b>Smart gear switching</b> (v2.15.12) — when unchecked, your gear is never touched. When checked, only bosses you assign a setup to will swap; consecutive bosses sharing the same setup skip redundant swaps, and switching between two different setups goes straight from one to the other. The set you were wearing before the bot's first swap is saved across page refreshes and automatically put back when the bot finishes (idle), stops, or moves to a boss with no gear switch (unless you pick a specific <b>Switch back to</b> set above).
                     </div>
                     <div class="rdb-row" style="color:var(--rdb-heading);font-size:11px;line-height:1.4;">
                         A Gear Setup is ONE combined loadout: your equipment AND the crystals that go with it, saved together. Capture one below, then assign it to a boss in the boss list above (or via Boss Profiles below). Right before attacking that boss, the bot switches your <b>Attack (PvE)</b> equipment to the saved setup, then applies its saved crystals — then, once it moves off that boss, switches to the Gear Setup picked in <b>Switch back to</b> above (if any).
@@ -11442,7 +11627,17 @@
         $('rdb-toggle').onclick  = () => { saveSettingsFromUI(); toggleBot(); };
         $('rdb-rescan').onclick  = () => scanInventoryOnce(true);
         $('rdb-gear-capture').onclick = () => gearCapturePresetPrompt(); // v2.9.3 (ported)
-        // v2.9.0 — toggling Boss Profiles changes which pickers render per boss row.
+        // v2.15.12 — toggling per-boss gear switching (from either Settings or Bosses tab) or Boss Profiles shows/hides per-boss gear pickers immediately.
+        {
+            const _ge = $('rdb-gear-enabled'), _geb = $('rdb-gear-enabled-bosses');
+            const _syncGearEn = (on) => {
+                if(_ge) _ge.checked = !!on;
+                if(_geb) _geb.checked = !!on;
+                saveSettingsFromUI(); renderBossList();
+            };
+            if(_ge) _ge.addEventListener('change', () => _syncGearEn(_ge.checked));
+            if(_geb) _geb.addEventListener('change', () => _syncGearEn(_geb.checked));
+        }
         { const _pe = $('rdb-profiles-enabled'); if(_pe) _pe.addEventListener('change', () => { saveSettingsFromUI(); renderBossList(); }); }
         { const _se = $('rdb-shield-targeting-enabled'); if(_se) _se.addEventListener('change', () => { saveSettingsFromUI(); }); }
         $('rdb-detect').onclick  = () => detectPlayerClass();
@@ -13089,13 +13284,15 @@
             const _heraldHint = _heraldRec
                 ? `<div class="rdb-oly-hint">🛡️ Herald · Lv ${olyLevel() || '?'} → default <b>${fmtAmount(olyHeraldCap(_heraldRec))}</b> LSP dmg${_heraldRec.god === 'artemis' ? ' (Orion stays 1b)' : ` (2b below Lv ${OLY_HERALD_LVL.toLocaleString('en-US')}, 3b from it)`}</div>` : '';
             const _heraldCtr = _heraldRec ? ctrHtml(_heraldRec.god, 'herald', r.nameLow, escapeHtml) : '';   // v2.9.32
-            let _pickerBlock = cfg.bossProfilesEnabled ? profilePicker : gearPicker;
-            // v2.9.36 - a selected Olympus boss / herald with NO Gear Setup switched on glows red until you scan (or pick a set)
-            if((_olyRec || _heraldRec) && checked && !ctrAssignedSet('x:' + r.nameLow)){
+            // v2.15.12 - Gear switching is opt-in via checkbox: when OFF (and Boss Profiles OFF), hide per-boss gear/fallback pickers
+            // so users who leave it unchecked simply fight in their current setup. When ON, show the picker and keep the
+            // helpful "Gear Setup not set" indicator on selected Olympus bosses/heralds so users know it isn't on an optimal setup yet.
+            let _pickerBlock = cfg.bossProfilesEnabled ? profilePicker : (cfg.gearSwitchEnabled ? gearPicker : '');
+            if((cfg.gearSwitchEnabled || cfg.bossProfilesEnabled) && (_olyRec || _heraldRec) && checked && !ctrAssignedSet('x:' + r.nameLow)){
                 _pickerBlock = `<div class="rdb-setwrap" data-unset="1" title="No Gear Setup is ON for this boss - tap 🔍 scan with your gear on, or pick a set"><div class="rdb-unset-note">⚠ Gear Setup not set - tap 🔍 scan</div>${_pickerBlock}</div>`;
             }
-            // v2.13.2 - Olympus boss / herald cards: pick the FALLBACK set that goes on after the damage is done
-            if((_olyRec || _heraldRec) && presets.length){
+            // v2.13.2 - Olympus boss / herald cards: optional FALLBACK set (only shown when gear switching / profiles is enabled)
+            if((cfg.gearSwitchEnabled || cfg.bossProfilesEnabled) && (_olyRec || _heraldRec) && presets.length){
                 _pickerBlock += `<div class="rdb-gear-line"><select class="rdb-boss-fallback" data-fallback="${escapeHtml(r.nameLow)}" title="This set goes back ON after you finish damaging ${escapeHtml(r.label)}">
                         <option value="">↩ no fallback set after damage</option>
                         ${presets.map(p => `<option value="${escapeHtml(p.id)}" ${(cfg.bossFallbackMap||{})[r.nameLow]===p.id?'selected':''}>↩ ${p.quick ? '' : '🎽 '}${escapeHtml(p.name)}</option>`).join('')}
@@ -13401,6 +13598,7 @@
         const lootSf = $('rdb-loot-sf'); if(lootSf) lootSf.value = cfg.lootSafetyMs;
         const affEl = $('rdb-aff'); if(affEl) affEl.checked = !!cfg.autoFarmControl;
         const gearEnEl2 = $('rdb-gear-enabled'); if(gearEnEl2) gearEnEl2.checked = !!cfg.gearSwitchEnabled; // v2.9.3 (ported)
+        const gearEnEl2b = $('rdb-gear-enabled-bosses'); if(gearEnEl2b) gearEnEl2b.checked = !!cfg.gearSwitchEnabled; // v2.15.12
         const baseEl2 = $('rdb-baseline-enabled'); if(baseEl2) baseEl2.checked = cfg.baselineSnapshotEnabled !== false; // v2.9.3
         const diagEl2 = $('rdb-diag'); if(diagEl2) diagEl2.checked = !!cfg.diagnosticMode; // v2.9.5
         const duelEnEl2 = $('rdb-duel-enabled'); if(duelEnEl2) duelEnEl2.checked = cfg.duelEnabled !== false;   // v2.9.8
@@ -14226,12 +14424,18 @@
   // No navigation, no clicks, no page changes: scanning stays pure fetch() + DOMParser.
   const DeadView = (() => {
     const COOKIE = 'hide_dead_monsters', JKEY = 'vml_deadview_journal_v1', STALE_MS = 45000;
+    // v2.15.12 - BUGFIX "every refresh opens the corpse (dead monsters) page instead of the wave":
+    //   '0' = SHOW dead monsters. The old code put the cookie back to '0' whenever it had been missing,
+    //   and once it was '0' it journaled '0' as "your original" - so the corpse view became permanent.
+    //   The normal value is now always HIDE ('1'); '0' only ever exists while one scan request is in flight.
+    const NORMAL = '1';
     let holders = 0;
     const readJ = () => { try { return JSON.parse(localStorage.getItem(JKEY) || 'null'); } catch (e) { return null; } };
     const writeJ = (j) => { try { if (j) localStorage.setItem(JKEY, JSON.stringify(j)); else localStorage.removeItem(JKEY); } catch (e) { } };
+    const normalOf = (orig) => (orig && orig !== '0') ? orig : NORMAL;
     function put(orig) {                       // orig: string value, or null = cookie did not exist
-      if (orig === null) { if (getCookie(COOKIE) !== '0') setCookie(COOKIE, '0'); }   // game default
-      else if (getCookie(COOKIE) !== orig) setCookie(COOKIE, orig);
+      const v = normalOf(orig);
+      if (getCookie(COOKIE) !== v) setCookie(COOKIE, v);
     }
     function acquire() {
       holders++;
@@ -14239,7 +14443,7 @@
       let orig;
       if (j && Date.now() - j.at < STALE_MS) orig = j.val;      // another holder (e.g. a 2nd tab) already journaled the real original
       else orig = getCookie(COOKIE);
-      writeJ({ val: orig, at: Date.now() });
+      writeJ({ val: normalOf(orig), at: Date.now() });
       if (getCookie(COOKIE) !== '0') setCookie(COOKIE, '0');
     }
     function release() {
@@ -14250,7 +14454,46 @@
     }
     function restoreNow() { holders = 0; const j = readJ(); if (j) { put(j.val); writeJ(null); } }
     // repair a journal left behind by a reload / crash during an earlier scan
-    (function recover() { const j = readJ(); if (j && Date.now() - j.at >= STALE_MS) { put(j.val); writeJ(null); } })();
+    // v2.15.12 - also repair a cookie stuck on '0' (corpse view), and if THIS wave page was rendered as the corpse
+    // view (dead cards on screen), reload it once with the normal cookie so a refresh always shows the live wave.
+    (function recover() {
+      try {
+        const j = readJ();
+        const fresh = !!(j && Date.now() - j.at < STALE_MS);
+        if (j && !fresh) { put(j.val); writeJ(null); }
+        const onWave = /active_wave\.php/i.test(location.pathname);
+        const deadShown = () => { try { return !!document.querySelector('.monster-card[data-dead="1"]'); } catch (e) { return false; } };
+        const reloadOnce = () => {
+          try {
+            const k = 'vml_deadview_reload_at', off = 'vml_deadview_reload_off', last = Number(sessionStorage.getItem(k) || 0);
+            if (localStorage.getItem(off) === '1') return;
+            if (Date.now() - last < 30000) {                    // we JUST reloaded and dead cards are still there:
+              localStorage.setItem(off, '1');                   // the cookie is not the cause on this account -> stop trying
+              return;
+            }
+            sessionStorage.setItem(k, String(Date.now()));
+            location.reload();
+          } catch (e) { }
+        };
+        if (!fresh) {
+          const cur = getCookie(COOKIE);
+          if (cur === null || cur === '0') put(cur);           // stuck / missing -> normal (hide dead)
+          if (onWave && deadShown()) reloadOnce();
+        } else if (onWave && getCookie(COOKIE) === '0' && deadShown()) {
+          // another tab is in the middle of a scan: wait until it lets go of the cookie, then reload once
+          let n = 0;
+          const t = setInterval(() => {
+            const jj = readJ();
+            const gone = !jj || Date.now() - jj.at >= STALE_MS;
+            if (!gone && ++n < 40) return;
+            clearInterval(t);
+            if (jj && Date.now() - jj.at >= STALE_MS) { put(jj.val); writeJ(null); }
+            else if (!jj) put(getCookie(COOKIE));
+            if (getCookie(COOKIE) !== '0') reloadOnce();
+          }, 750);
+        }
+      } catch (e) { }
+    })();
     window.addEventListener('beforeunload', () => { if (holders > 0) restoreNow(); });
     window.addEventListener('pagehide', () => { if (holders > 0) restoreNow(); });
     return { acquire, release, restoreNow };
