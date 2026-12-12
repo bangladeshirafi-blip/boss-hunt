@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rahik's DMG Boss Script
 // @namespace    rahiks-dmg-boss-script
-// @version      2.15.12
+// @version      2.15.13
 // @description  Boss damage automation for demonicscans.org: damage caps, phases, loot, gear/crystal switching, built-in Mob Looter and Player Level Tags. Icon docks into the game's quick-action column.
 // @author       Rahik
 // @match        https://demonicscans.org/*
@@ -37,7 +37,7 @@
     // ══════════════════════════════════════════════════════════
     // VERSION
     // ══════════════════════════════════════════════════════════
-    const SCRIPT_VERSION = '2.15.12';
+    const SCRIPT_VERSION = '2.15.13';
 
     // ══════════════════════════════════════════════════════════
     // ENDPOINTS
@@ -1138,15 +1138,20 @@
     const _UID_RXS = [
         /["']userId["']\s*:\s*["']?(\d{1,12})/,
         /["']user_id["']\s*:\s*["']?(\d{1,12})/,
+        /data-user-id=["'](\d{1,12})["']/i,
         /\buser_?[iI]d\s*=\s*["']?(\d{1,12})/,
         /name=["']user_id["'][^>]*value=["'](\d{1,12})/,
         /value=["'](\d{1,12})["'][^>]*name=["']user_id["']/,
         /["']?USER_ID["']?\s*[:=]\s*["']?(\d{1,12})/
     ];
-    function _uidFromText(t){
+    function _uidFromText(t, allowPid){
         try {
             const str = String(t || '');
             for(const rx of _UID_RXS){ const m = str.match(rx); if(m && _validUid(m[1])) return _validUid(m[1]); }
+            if(allowPid){
+                const pm = str.match(/player\.php\?pid=(\d{1,12})/i);
+                if(pm && _validUid(pm[1])) return _validUid(pm[1]);
+            }
         } catch(_){}
         return null;
     }
@@ -1177,22 +1182,45 @@
         }
         return null;
     }
+    function _uidFromSaved(){
+        try {
+            const o = JSON.parse(localStorage.getItem(UID_KEY) || 'null');
+            if(o && _validUid(o.id) && (Date.now() - (o.at || 0)) < UID_STALE_OK_MS) return o.id;
+        } catch(_){}
+        try {
+            for(const k of ['ds_user_id', 'veyra_user_id']){
+                const ok = _validUid(localStorage.getItem(k));
+                if(ok) return ok;
+            }
+        } catch(_){}
+        return null;
+    }
     // async: ask the server with the session cookie. net=true means "could not reach it" (NOT logged out).
+    // v2.15.12 - also check /game_dash.php and /stats.php (which carry the player's own pid/userId),
+    // and only treat the user as logged out when the server actually redirects to login (not on an
+    // HTTP 200 page that simply didn't print userId in its HTML).
     async function _uidFromServer(){
-        const urls = [location.href, WAVE_PAGE_URL, BASE + '/'];
-        let reached = false, loggedOutHint = false;
-        for(const u of urls){
+        const urls = [
+            { u: `${BASE}/game_dash.php`, allowPid: true },
+            { u: `${BASE}/stats.php`,     allowPid: true },
+            { u: location.href,           allowPid: false },
+            { u: WAVE_PAGE_URL,           allowPid: false },
+            { u: BASE + '/',              allowPid: false }
+        ];
+        let reached = false, loggedOutHint = false, loggedInHint = false;
+        for(const item of urls){
             try {
-                const r = await fetch(u, { credentials: 'include', cache: 'no-store' });
+                const r = await fetch(item.u, { credentials: 'include', cache: 'no-store' });
                 if(!r.ok) continue;
                 reached = true;
-                if(/login|signin|register/i.test(r.url || '') && !/active_wave|battle|dungeon/i.test(r.url || '')) loggedOutHint = true;
+                if(/login|signin|register/i.test(r.url || '') && !/active_wave|battle|dungeon|game_dash|stats/i.test(r.url || '')) loggedOutHint = true;
                 const html = await r.text();
-                const id = _uidFromText(html);
-                if(id) return { id, net: false };
+                if(/stamina_span|logout\.php|inventory\.php|game_dash\.php/i.test(html)) loggedInHint = true;
+                const id = _uidFromText(html, item.allowPid);
+                if(id) return { id, net: false, loggedOutHint: false };
             } catch(_){ /* network error — try the next url */ }
         }
-        return { id: null, net: !reached, loggedOutHint };
+        return { id: null, net: !reached, loggedOutHint: loggedOutHint && !loggedInHint };
     }
     function _uidRemember(id){
         _uid = id; _uidAt = Date.now(); _uidNetFails = 0;
@@ -1203,23 +1231,30 @@
         if(!force && _uid && (Date.now() - _uidAt) < UID_TTL_MS) return { id: _uid, src: 'cache' };
         if(_uidP) return _uidP;
         _uidP = (async () => {
-            let netFail = false;
+            // Fast path: live page globals / inputs / cookies (zero network delay)
+            if(!force){
+                const p0 = _uidFromPage();
+                if(p0){ _uidRemember(p0.id); return { id: p0.id, src: p0.src }; }
+            }
+            let netFail = false, loggedOut = false;
             for(let a = 0; a < 3; a++){
-                const s = await _uidFromServer();                       // 1) server first
+                const s = await _uidFromServer();                       // 1) server (game_dash, stats, wave, home)
                 if(s.id){ _uidRemember(s.id); return { id: s.id, src: 'server' }; }
                 const p = _uidFromPage();                               // 2) live page / 3) cookie
                 if(p){ _uidRemember(p.id); return { id: p.id, src: p.src }; }
                 netFail = !!s.net;
+                loggedOut = !!s.loggedOutHint;
                 if(a < 2) await sleep((netFail ? 1500 : 700) * (a + 1));
             }
-            if(netFail){                                                // 4) network down → last known id
-                try {
-                    const o = JSON.parse(localStorage.getItem(UID_KEY) || 'null');
-                    if(o && _validUid(o.id) && (Date.now() - o.at) < UID_STALE_OK_MS){
-                        _uid = o.id; _uidAt = Date.now() - UID_TTL_MS + 60000;   // re-check server in ~1 min
-                        return { id: o.id, src: 'saved' };
-                    }
-                } catch(_){}
+            // v2.15.12 - fall back to the saved user id whenever the server did NOT actually redirect
+            // us to a login page (previously only fell back on netFail, causing false "no login session"
+            // stalls after a refresh when an HTTP 200 page simply didn't contain userId in its HTML).
+            if(!loggedOut){
+                const saved = _uidFromSaved();
+                if(saved){
+                    _uid = saved; _uidAt = Date.now() - UID_TTL_MS + 60000;   // re-check server in ~1 min
+                    return { id: saved, src: 'saved' };
+                }
             }
             return { id: null, net: netFail };
         })();
