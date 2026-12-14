@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rahik's DMG Boss Script
 // @namespace    rahiks-dmg-boss-script
-// @version      2.15.13
+// @version      2.15.14
 // @description  Boss damage automation for demonicscans.org: damage caps, phases, loot, gear/crystal switching, built-in Mob Looter and Player Level Tags. Icon docks into the game's quick-action column.
 // @author       Rahik
 // @match        https://demonicscans.org/*
@@ -37,7 +37,7 @@
     // ══════════════════════════════════════════════════════════
     // VERSION
     // ══════════════════════════════════════════════════════════
-    const SCRIPT_VERSION = '2.15.13';
+    const SCRIPT_VERSION = '2.15.14';
 
     // ══════════════════════════════════════════════════════════
     // ENDPOINTS
@@ -8023,31 +8023,34 @@
         const cls = (cfg.useClassSkill && manaActive) ? effectiveClass() : null;
         const cs  = cls ? getActiveClassSkill(cls) : null;
 
-        // ---------- 1) JOIN ----------
-        try{
-            await paceWait(cfg.minActionGapMs);
-            const fd = new FormData();
-            let joinUrl;
-            if(boss.kind === 'dungeon'){
-                fd.append('dgmid',       boss.monsterId);
-                fd.append('instance_id', boss.instanceId);
-                fd.append('location_id', boss.locationId);
-                joinUrl = DUNGEON_JOIN_URL;
-            } else {
-                fd.append('monster_id', boss.monsterId);
-                fd.append('user_id', userId);
-                joinUrl = WAVE_JOIN_URL;
-            }
-            const r = await postWithRetry(joinUrl, fd, `join(${boss.name})`);
-            markAction();
-            if(r){
-                const txt = (await r.text()).toLowerCase();
-                if(txt.includes('invalid monster') || txt.includes('already dead')){
-                    log(`⏭️ ${boss.name} dead/invalid — skip`);
-                    return { ok:false, retry:false, reason:'dead' };
+        // ---------- 1) JOIN (v2.15.14: once per boss engagement; auto-rejoin if server asks) ----------
+        if(!boss._joined){
+            try{
+                await paceWait(cfg.minActionGapMs);
+                const fd = new FormData();
+                let joinUrl;
+                if(boss.kind === 'dungeon'){
+                    fd.append('dgmid',       boss.monsterId);
+                    fd.append('instance_id', boss.instanceId);
+                    fd.append('location_id', boss.locationId);
+                    joinUrl = DUNGEON_JOIN_URL;
+                } else {
+                    fd.append('monster_id', boss.monsterId);
+                    fd.append('user_id', userId);
+                    joinUrl = WAVE_JOIN_URL;
                 }
-            }
-        } catch(e){ log(`⚠️ join (${boss.name}): ${e.message}`); }
+                const r = await postWithRetry(joinUrl, fd, `join(${boss.name})`);
+                markAction();
+                if(r){
+                    const txt = (await r.text()).toLowerCase();
+                    if(txt.includes('invalid monster') || txt.includes('already dead')){
+                        log(`⏭️ ${boss.name} dead/invalid — skip`);
+                        return { ok:false, retry:false, reason:'dead' };
+                    }
+                    if(r.ok) boss._joined = true;
+                }
+            } catch(e){ log(`⚠️ join (${boss.name}): ${e.message}`); }
+        }
 
         // ---------- 2) Mage soloCast (Fireball) — one-shot, no slash stage ----------
         if(cs && cs.soloCast){
@@ -8082,12 +8085,20 @@
                     boss.sessionDmg = (boss.sessionDmg || 0) + (reportedHit > 0 ? reportedHit : (!wasProbing && deltaHit > 0 ? deltaHit : estTierDmg(MIN_ATTACK_SKILL)));
                     boss.userDmg = Math.max(wasProbing ? total : Math.max(boss.userDmg || 0, total), guardDealt(boss));
                     boss.needsProbe = false;
+                    boss._joined = true;
+                    if(_hasTotal) boss._serverDmgConfirmed = true;
                     // v2.0.3 — exact-cap exit. Only mark capped on true server-confirmed >= cap.
                     {
                         if(boss.cap > 0 && boss.userDmg > boss.cap){
                             log(`⚠️ overshoot <b style="color:#7CE0FF">${boss.name}</b> +${fmtNum(boss.userDmg - boss.cap)} (soloCast)`, 'warn');
                         }
-                        if(boss.cap > 0 && boss.userDmg >= boss.cap) boss.capped = true;
+                        if(boss.cap > 0 && boss.userDmg >= boss.cap){
+                            boss.capped = true;
+                            if(_hasTotal && rawTotalNow >= boss.cap){
+                                boss._capConfirmedByServer = true;
+                                try { BossQueue.sync(boss, true); } catch(_){}
+                            }
+                        }
                     }
                     stats.hits++; stats.dmg += perHit; saveStats();
                     log(`🔥 <b style="color:#FFC857">${cs.label}</b> [${cls}] → <b style="color:#7CE0FF">${boss.name}</b> · perHit <b style="color:#FFC857">${fmtNum(perHit)}</b> · total <b style="color:#FFC857">${fmtNum(total)}</b> · stam <b style="color:#7CFFA0">${stam}</b> · mp <b style="color:#C39BFF">${mp}</b>`, 'dmg');
@@ -8095,6 +8106,7 @@
                     return { ok:true };
                 }
                 const msg = String(j.message || j.error || JSON.stringify(j));
+                if(isRejoinError(msg)) boss._joined = false;   // v2.15.14 - auto-rejoin on next attempt
                 const res = classifyReject(msg);
                 log(`⚠️ ${cs.label} rejected: ${msg}`, 'warn');
                 return res;
@@ -8177,6 +8189,7 @@
                         j = await r.json().catch(() => ({}));
                     }
                     const _skillMsg = String(j && (j.message || j.error) || '');
+                    if(!sacrificialUsed && isRejoinError(_skillMsg)) boss._joined = false;   // v2.15.14 - auto-rejoin on next attempt
                     if(j && typeof j === 'object' && !sacrificialUsed) DmgCap.record(boss, j);
                     if(j.status === 'success' || j.totaldmgdealt !== undefined){
                         if(j.mp !== undefined) mp = parseNum(j.mp);
@@ -8413,6 +8426,8 @@
                     boss.sessionDmg = (boss.sessionDmg || 0) + (reportedHit > 0 ? reportedHit : (!wasProbing && deltaHit > 0 ? deltaHit : estTierDmg(tier)));
                     boss.userDmg = Math.max(wasProbing ? serverTotal : Math.max(boss.userDmg || 0, serverTotal), guardDealt(boss));
                     boss.needsProbe = false; // v2.7.8 — have a real confirmed number now; resume normal tier-fit logic next hit
+                    boss._joined = true;
+                    if(_hasTotal) boss._serverDmgConfirmed = true;
                     // v2.0.3 — server-confirmed exit only (no early percentage lock).
                     {
                         if(boss.cap > 0 && boss.userDmg > boss.cap){
@@ -8420,6 +8435,10 @@
                         }
                         if(boss.cap > 0 && boss.userDmg >= boss.cap){
                             boss.capped = true;
+                            if(_hasTotal && rawTotalNow >= boss.cap){
+                                boss._capConfirmedByServer = true;
+                                try { BossQueue.sync(boss, true); } catch(_){}
+                            }
                             log(`🏁 <b style="color:#7CE0FF">${boss.name}</b> reached cap (${fmtNum(boss.userDmg)} / ${fmtNum(boss.cap)})`, 'info');
                             toast(`🏁 <b>${esc(boss.name)}</b> capped · ${fmtNum(boss.userDmg)} / ${fmtNum(boss.cap)}`, 'ok');
                         }
@@ -8442,6 +8461,7 @@
                 }
 
                 const msg = String(j.message || j.error || JSON.stringify(j));
+                if(isRejoinError(msg)) boss._joined = false;   // v2.15.14 - auto-rejoin on next attempt
                 // v2.9.0 — the SLASH attack itself came back shielded (buff didn't fully
                 // pierce, or no class skill was cast this cycle). Flag the boss so the next
                 // cycle's SEAL stage diverts the cast, and — if a class skill exists and
@@ -9495,11 +9515,16 @@
                 if(_gr2 === 'retry'){ log('🔁 Gribbles: gear not confirmed back yet — holding the boss attack and retrying.', 'warn'); await sleep(4000); continue innerLoop; }
                 if(_gr2 === 'done'){ if(activeBoss) activeBoss.needsProbe = true; }
             }
-            // v2.9.14 — also refresh on a timer, not only every 5th hit: failed attempts don't
-            // increase `hits`, so the old rule could go indefinitely without a fresh reading.
-            if(hits % 5 === 0 || (Date.now() - _loopStatsAt) > 15000){ _loopStatsAt = Date.now(); applyStats(await fetchStats()); if(myToken !== cycleToken || !running){ exitLog('stop-or-token','periodic-stats'); break; } }
+            // v2.9.14 — refresh stats every 5 hits or every 15s (v2.15.14: skip redundant fetch on hits===0 if fresh)
+            if((hits > 0 && hits % 5 === 0) || (Date.now() - _loopStatsAt) > 15000){ _loopStatsAt = Date.now(); applyStats(await fetchStats()); if(myToken !== cycleToken || !running){ exitLog('stop-or-token','periodic-stats'); break; } }
             // v2.9.12 — live cap: picks up cap edits and timed dungeon windows mid-fight.
-            if(activeBoss){ const _c = liveCapFor(activeBoss); if(_c > 0) activeBoss.cap = _c; }   // v2.15.4 - one resolver (also covers phase-3 bosses now)
+            if(activeBoss){
+                const _c = liveCapFor(activeBoss);
+                if(_c > 0){
+                    if(_c > (activeBoss.cap || 0)) activeBoss._capConfirmedByServer = false;
+                    activeBoss.cap = _c;
+                }
+            }   // v2.15.4 - one resolver (also covers phase-3 bosses now)
             // v2.9.12 — server truth every 6 hits (and right after a refill/heal probe): damage
             // dealt by another tab, by hand, or missed by our tracking still stops the bot.
             if(activeBoss && hits > 0 && (hits % 6 === 0)){
@@ -9514,7 +9539,8 @@
                 const _trip = Math.max(_pct, _flr);
                 if(cfg.hpPotEnabled && hp>=0 && _trip>0 && hp<=_trip){
                     const _healed = await useHpPot();
-                    if(_healed && activeBoss) activeBoss.needsProbe = true;
+                    // v2.15.14 - only force a probe after healing if we haven't had a server-confirmed totaldmgdealt yet
+                    if(_healed && activeBoss && !activeBoss._serverDmgConfirmed) activeBoss.needsProbe = true;
                 }
             }
             // v1.8.4 — only refill stamina when we actually have a fightable boss with cap remaining (restored from v1.7.7)
@@ -9526,11 +9552,17 @@
 
             const remaining = Math.max(0, (activeBoss.cap||0) - guardDealt(activeBoss));
             if(remaining <= 0){
-                // v1.7.5 — confirm with server before declaring the boss capped.
+                // v2.15.14 - fast cap exit: if damage.php JUST confirmed totaldmgdealt >= cap, skip the redundant
+                // confirmCapped() wave-page fetch and move straight to the next boss. Otherwise confirm with server.
                 const _cb = activeBoss;   // v2.15.12 - the boss we are confirming (activeBoss can be swapped during the await)
-                const ok = await confirmCapped(_cb);
+                const ok = _cb._capConfirmedByServer ? true : await confirmCapped(_cb);
                 if(ok){
-                    log(`✅ <b style="color:#7f7">${_cb.name}</b> capped — next`);
+                    if(_cb._capConfirmedByServer){
+                        try { BossQueue.sync(_cb, true); } catch(_){}
+                        log(`✅ <b style="color:#7f7">${_cb.name}</b> capped (${fmtNum(_cb.userDmg)}/${fmtNum(_cb.cap)}, server-confirmed) — next`);
+                    } else {
+                        log(`✅ <b style="color:#7f7">${_cb.name}</b> capped — next`);
+                    }
                     diagOnce('target', `✅ TARGET CAPPED → ${_cb.name}`, 'info');
                     activeBoss = null; saveActive(); resetAttackState();
                     cleared = true; exitLog('capped-confirmed'); break;
