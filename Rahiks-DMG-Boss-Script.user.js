@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rahik's DMG Boss Script
 // @namespace    rahiks-dmg-boss-script
-// @version      2.15.15
+// @version      2.15.16
 // @description  Boss damage automation for demonicscans.org: damage caps, phases, loot, gear/crystal switching, built-in Mob Looter and Player Level Tags. Icon docks into the game's quick-action column.
 // @author       Rahik
 // @match        https://demonicscans.org/*
@@ -37,7 +37,7 @@
     // ══════════════════════════════════════════════════════════
     // VERSION
     // ══════════════════════════════════════════════════════════
-    const SCRIPT_VERSION = '2.15.15';
+    const SCRIPT_VERSION = '2.15.16';
 
     // ══════════════════════════════════════════════════════════
     // ENDPOINTS
@@ -1264,6 +1264,20 @@
 
     function parseNum(raw, fallback=0){
         const v = parseInt(String(raw ?? '').replace(/[,\s_]/g,''), 10);
+        return Number.isFinite(v) ? v : fallback;
+    }
+    // v2.15.16 - stat parser that handles abbreviated values ("2.56M", "640K"), dot-grouped integers
+    // ("2.565.800"), and standard comma-separated integers ("2,565,800"). Fixes "HP 2/2565800" where
+    // parseInt("2.56M", 10) returned 2 and burned HP potions endlessly at full HP.
+    function parseStatNum(raw, fallback=null){
+        const s = String(raw ?? '').trim();
+        if(!s) return fallback;
+        if(/[kmbt]\s*$/i.test(s)){
+            const v = parseAmount(s, NaN);
+            return Number.isFinite(v) ? v : fallback;
+        }
+        if(/^\d{1,3}(?:\.\d{3})+$/.test(s)) return parseInt(s.replace(/\./g, ''), 10);
+        const v = parseInt(s.replace(/[,\s_]/g, ''), 10);
         return Number.isFinite(v) ? v : fallback;
     }
     // v2.9.0 — human-friendly big-number entry/display.
@@ -4169,12 +4183,12 @@
             const meta = row.querySelector('.res-meta')?.textContent?.trim();
             if(!meta) return;
             const [a,b] = meta.split('/');
-            if(lbl.includes('hp')){ h = parseNum(a, h); if(b) hMax = parseNum(b, hMax); }
-            else if(lbl.includes('mp') || lbl.includes('mana')){ m = parseNum(a, m); if(b) mMax = parseNum(b, mMax); }
+            if(lbl.includes('hp')){ h = parseStatNum(a, h); if(b) hMax = parseStatNum(b, hMax); }
+            else if(lbl.includes('mp') || lbl.includes('mana')){ m = parseStatNum(a, m); if(b) mMax = parseStatNum(b, mMax); }
         });
         if(h===null){
             const el = doc.querySelector('.playerhp .muted');
-            if(el){ const [a,b] = el.textContent.trim().split('/'); h = parseNum(a, h); if(b) hMax = parseNum(b, hMax); }
+            if(el){ const [a,b] = el.textContent.trim().split('/'); h = parseStatNum(a, h); if(b) hMax = parseStatNum(b, hMax); }
         }
         const stEl = doc.getElementById('stamina_span');
         if(stEl){
@@ -5918,7 +5932,7 @@
             }
             // Prefer a server-confirmed hp value when the response happens to include one.
             let _hpConfirmed = false;
-            try{ const j = JSON.parse(txt); if(j.hp !== undefined){ hp = parseNum(j.hp); _hpConfirmed = true; } } catch {}
+            try{ const j = JSON.parse(txt); if(j.hp !== undefined){ const v = parseStatNum(j.hp, null); if(v !== null){ hp = v; _hpConfirmed = true; } } } catch {}
             // v2.7.7 — BUGFIX (potion used after every hit): if the response didn't carry a
             // usable hp value, hp used to stay at its stale pre-heal number — the very next
             // hit-cycle's threshold check would see that same stale low value and heal AGAIN,
@@ -8420,7 +8434,7 @@
                     if(j.stamina !== undefined) setStam(parseNum(j.stamina), 'server');   // v2.9.10
                     if(j.mp      !== undefined) mp   = parseNum(j.mp);
                     const hpAfter = j.retaliation?.user_hp_after;
-                    if(hpAfter !== undefined) hp = parseNum(hpAfter);
+                    if(hpAfter !== undefined){ const _hv = parseStatNum(hpAfter, null); if(_hv !== null) hp = _hv; }
                     // v2.9.29 - Generals: the server announces phase 2 right in the attack reply (j.phase.changed / j.phase.image)
                     try{
                         const _gr = olyBossFor(boss.nameLow);
@@ -9055,7 +9069,7 @@
                 if(gained > cap * 2) diagOnce('gribble-bigslash', `⚠️ Gribbles: ONE Slash dealt ${fmtNum(gained)} (above ${fmtNum(cap)} cap).`, 'warn');
                 if(j.stamina !== undefined) setStam(parseNum(j.stamina), 'server');
                 if(j.mp !== undefined) mp = parseNum(j.mp);
-                const hpAfter = j.retaliation?.user_hp_after; if(hpAfter !== undefined) hp = parseNum(hpAfter);
+                const hpAfter = j.retaliation?.user_hp_after; if(hpAfter !== undefined){ const _hv = parseStatNum(hpAfter, null); if(_hv !== null) hp = _hv; }
                 stuck = gained <= 0 ? stuck + 1 : 0;
                 if(hits % 50 === 1) log(`🗡 <b style="color:#9be15d">${esc(mob.name)}</b> #${esc(mob.monsterId)} · Slash · +${fmtNum(gained)} · total <b style="color:#FFC857">${fmtNum(total)}</b> / ${fmtNum(cap)}`);
                 const hpVal = j.hp && j.hp.value !== undefined ? parseNum(j.hp.value) : null;
