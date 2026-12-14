@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rahik's DMG Boss Script
 // @namespace    rahiks-dmg-boss-script
-// @version      2.15.14
+// @version      2.15.15
 // @description  Boss damage automation for demonicscans.org: damage caps, phases, loot, gear/crystal switching, built-in Mob Looter and Player Level Tags. Icon docks into the game's quick-action column.
 // @author       Rahik
 // @match        https://demonicscans.org/*
@@ -37,7 +37,7 @@
     // ══════════════════════════════════════════════════════════
     // VERSION
     // ══════════════════════════════════════════════════════════
-    const SCRIPT_VERSION = '2.15.14';
+    const SCRIPT_VERSION = '2.15.15';
 
     // ══════════════════════════════════════════════════════════
     // ENDPOINTS
@@ -2856,14 +2856,14 @@
                 potionItemId:   0,              // inv_id (auto-filled by inventory scan if name matches)
                 mpPerPotion:    20,             // restored per potion (kept in sync with potionType)
                 threshold:      20,             // "Use when MP ≤"
-                fillTo:         60,             // "Fill to Amount (MP)"
+                fillTo:         160,            // "Fill to Amount (MP)" (v2.15.15: at least 160 MP)
                 lockDelaySec:   2,              // "Lock Delay after use (s)" — quiet window after burst
                 fullMaxAt0:     true,           // "FULL MAX (at 0 MP)"
             },
 
-            // Stamina pots
+            // Stamina pots (v2.15.15: Potion B / Large Stamina Potion ON by default)
             stamPotA_enabled: false, stamPotA_invId: 0, stamPotA_label: 'Full Stamina Potion',  stamPotA_max: 10,
-            stamPotB_enabled: false, stamPotB_invId: 0, stamPotB_label: 'Large Stamina Potion', stamPotB_max: 10,
+            stamPotB_enabled: true,  stamPotB_invId: 0, stamPotB_label: 'Large Stamina Potion', stamPotB_max: 10,
 
             // HP pot
             hpPotEnabled:  true,    // v2.13.7 - ON by default (inv_id is auto-detected from inventory.php)
@@ -3391,6 +3391,16 @@
         if(!localStorage.getItem('rahik_v2140_hpmax0')){
             cfg.hpPotMax = 0;
             localStorage.setItem('rahik_v2140_hpmax0', '1');
+            localStorage.setItem(CFG_KEY, JSON.stringify(cfg));
+        }
+        // v2.15.15 - one-time: turn Potion B (Large Stamina Potion) & HP Potion ON by default,
+        // and raise the Mana "Fill to" target to at least 160 MP (threshold stays 20).
+        if(!localStorage.getItem('rahik_v21515_pot_defaults')){
+            cfg.stamPotB_enabled = true;
+            cfg.hpPotEnabled = true;
+            if(!cfg.mana) cfg.mana = {};
+            if((Number(cfg.mana.fillTo) || 0) < 160) cfg.mana.fillTo = 160;
+            localStorage.setItem('rahik_v21515_pot_defaults', '1');
             localStorage.setItem(CFG_KEY, JSON.stringify(cfg));
         }
     } catch(_){}
@@ -6071,7 +6081,9 @@
 
         function computeTarget(currentMp, maxMp){
             if(m().fullMaxAt0 && currentMp <= 0 && maxMp > 0) return maxMp;
-            return Math.max(0, +m().fillTo || 0);
+            // v2.15.15 - always fill up to at least 160 MP (capped at maxMp if maxMp < 160)
+            const raw = Math.max(160, +m().fillTo || 160);
+            return (maxMp > 1) ? Math.min(maxMp, raw) : raw;
         }
 
         function shouldRefill(currentMp, maxMp, sealNeedsMp){
@@ -13651,7 +13663,7 @@
             const mty = $('rdb-mana-type');    if(mty) mty.value  = cfg.mana.potionType || 'S';
             const mi  = $('rdb-mana-id');      if(mi)  mi.value   = cfg.mana.potionItemId || 0;
             const mt  = $('rdb-mana-thr');     if(mt)  mt.value   = cfg.mana.threshold ?? 20;
-            const mfi = $('rdb-mana-fill');    if(mfi) mfi.value  = cfg.mana.fillTo ?? 60;
+            const mfi = $('rdb-mana-fill');    if(mfi) mfi.value  = Math.max(160, cfg.mana.fillTo ?? 160);
             const mlk = $('rdb-mana-lock');    if(mlk) mlk.value  = cfg.mana.lockDelaySec ?? 2;
             const mfm = $('rdb-mana-fullmax'); if(mfm) mfm.checked = !!cfg.mana.fullMaxAt0;
             const ms  = $('rdb-mana-status');  if(ms)  ms.textContent = manaModule.statusLine();
@@ -13720,6 +13732,38 @@
         if(targets.length === 0 && !cfg.autoTargetAllOnPage){
             issues.push({ level:'warn', msg:`Auto-target is OFF and no bosses selected → bot will idle.` });
         }
+        // v2.15.15 - guide the user to enable essential potions when turned off or missing inv_id
+        if(!cfg.stamPotA_enabled && !cfg.stamPotB_enabled){
+            issues.push({
+                level: 'warn',
+                msg: 'Both Stamina Potions (A & B) are OFF — enable Large Stamina Potion (Potion B) so the bot can refill.',
+                action: { label: 'Enable Potion B (LSP)', fn: () => { cfg.stamPotB_enabled = true; saveCfg(); applyCfgToUI(); refreshValidation(); log('🧪 Enabled Large Stamina Potion (Potion B).'); } }
+            });
+        }
+        if(!cfg.hpPotEnabled){
+            issues.push({
+                level: 'warn',
+                msg: 'HP Potion auto-heal is OFF — enable it so the bot heals automatically.',
+                action: { label: 'Enable HP Pot', fn: () => { cfg.hpPotEnabled = true; saveCfg(); applyCfgToUI(); refreshValidation(); log('❤️ Enabled HP Potion auto-heal.'); } }
+            });
+        }
+        if(cfg.useClassSkill && !(cfg.mana && cfg.mana.enabled)){
+            issues.push({
+                level: 'warn',
+                msg: 'Class Skill is ON but Auto Mana Refill is OFF — enable Auto Mana so class skills do not run dry.',
+                action: { label: 'Enable Auto Mana', fn: () => { if(!cfg.mana) cfg.mana = {}; cfg.mana.enabled = true; if((Number(cfg.mana.fillTo)||0) < 160) cfg.mana.fillTo = 160; saveCfg(); applyCfgToUI(); refreshValidation(); log('💧 Enabled Auto Mana Refill (threshold 20 → fill to 160+).'); } }
+            });
+        }
+        const needPotScan = (cfg.stamPotB_enabled && !(cfg.stamPotB_invId || auto.largeStam))
+                         || (cfg.stamPotA_enabled && !(cfg.stamPotA_invId || auto.fullStam))
+                         || (cfg.hpPotEnabled && !(cfg.hpPotInvId || auto.hp));
+        if(needPotScan){
+            issues.push({
+                level: 'warn',
+                msg: 'One or more enabled potions have no Inventory ID yet — scan inventory to auto-fill them.',
+                action: { label: 'Scan Inventory', fn: () => { scanInventoryOnce(true).then(() => { applyCfgToUI(); refreshValidation(); }); } }
+            });
+        }
         return issues;
     }
     // v2.9.22 — glowing red dot on the cards / tabs that still need setup. Only the minimum the bot needs to fight a boss:
@@ -13735,6 +13779,9 @@
             });
             mark(/^\s*Bosses \(select/i, needBoss);
             mark(/Wave Target/i, needWave);
+            const needPot = (!cfg.stamPotA_enabled && !cfg.stamPotB_enabled) || !cfg.hpPotEnabled;
+            mark(/Stamina|HP Potion|Potions/i, needPot);
+            mark(/Mana/i, !!(cfg.useClassSkill && !(cfg.mana && cfg.mana.enabled)));
             // v2.9.37 - Gear Setup toggle: red until a scan (or a picked set) switches it ON, while a boss that has a counter is ticked
             const _tg = (cfg.targetBosses || []).some(k => { try{ return !!olyAnyFor(String(k).toLowerCase()); }catch{ return false; } });
             const needGear = _tg && !cfg.gearSwitchEnabled && !cfg.bossProfilesEnabled;
