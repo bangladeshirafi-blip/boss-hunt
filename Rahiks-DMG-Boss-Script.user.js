@@ -1,13 +1,23 @@
 // ==UserScript==
 // @name         Rahik's DMG Boss Script
 // @namespace    rahiks-dmg-boss-script
-// @version      2.15.16
+// @version      2.15.18
 // @description  Boss damage automation for demonicscans.org: damage caps, phases, loot, gear/crystal switching, built-in Mob Looter and Player Level Tags. Icon docks into the game's quick-action column.
 // @author       Rahik
-// @match        https://demonicscans.org/*
-// @match        https://www.demonicscans.org/*
-// @match        http://demonicscans.org/*
-// @match        http://www.demonicscans.org/*
+// @match        *://demonicscans.org/*
+// @match        *://www.demonicscans.org/*
+// @exclude      *://*demonicscans.org/
+// @exclude      *://*demonicscans.org/index.php*
+// @exclude      *://*demonicscans.org/manga*
+// @exclude      *://*demonicscans.org/title*
+// @exclude      *://*demonicscans.org/chapter*
+// @exclude      *://*demonicscans.org/read*
+// @exclude      *://*demonicscans.org/search*
+// @exclude      *://*demonicscans.org/genre*
+// @exclude      *://*demonicscans.org/latest*
+// @exclude      *://*demonicscans.org/updates*
+// @exclude      *://*demonicscans.org/login*
+// @exclude      *://*demonicscans.org/register*
 // @updateURL    https://raw.githubusercontent.com/bangladeshirafi-blip/boss-hunt/main/Rahiks-DMG-Boss-Script.user.js
 // @downloadURL  https://raw.githubusercontent.com/bangladeshirafi-blip/boss-hunt/main/Rahiks-DMG-Boss-Script.user.js
 // @grant        none
@@ -34,10 +44,22 @@
 (() => {
     'use strict';
 
+    // v2.15.17 - GAME-SECTION GATE: never run on the manga section (index.php, /, /manga/, /chapter/, etc.).
+    // Shared across all 3 modules in this script (Boss Bot, Mob Looter, Player Level Tags).
+    window.__rahikIsGamePage = function(){
+        try {
+            const p = (location.pathname || '/').toLowerCase();
+            if(p === '/' || p === '/index.php' || /^\/(index\.php|manga|title|chapter|read|search|genre|latest|updates|bookmarks|history|login|register|signin|signup)\b/.test(p)) return false;
+            if(/(game_dash|active_wave|battle|inventory|power_crystals|classes|stats|player|profile|pvp|guild|dungeon|adventurers_guild|shop|blacksmith|craft|arena|quest|raid|tower|market|auction|pets|mount|skill|talent|leaderboard|ranking|event|boss|wave|expedition|alchemy|enchant|forge|tavern|training|world_boss|summon|rift|abyss|olympus|crucible)/.test(p)) return true;
+            return !!(document.getElementById('stamina_span') || document.querySelector('.gtb, .game-topbar, .player-resources, .gtb-exp-top'));
+        } catch(_) { return false; }
+    };
+    if(!window.__rahikIsGamePage()) return;
+
     // ══════════════════════════════════════════════════════════
     // VERSION
     // ══════════════════════════════════════════════════════════
-    const SCRIPT_VERSION = '2.15.16';
+    const SCRIPT_VERSION = '2.15.17';
 
     // ══════════════════════════════════════════════════════════
     // ENDPOINTS
@@ -1175,6 +1197,12 @@
                 const ok = _uidFromText(t);
                 if(ok) return { id: ok, src: 'page-script' };
             }
+        } catch(_){}
+        try {
+            const nav = document.querySelector('.gtb, .game-topbar, header, nav');
+            const a = (nav || (/game_dash|stats|inventory|classes/i.test(location.pathname) ? document : null))?.querySelector('a[href*="player.php?pid="]');
+            const m = a && (a.getAttribute('href') || '').match(/pid=(\d{1,12})/);
+            if(m && _validUid(m[1])) return { id: _validUid(m[1]), src: 'page-profile-link' };
         } catch(_){}
         for(const nm of ['demon', 'user_id', 'uid']){
             const ok = _validUid(cookie(nm));
@@ -4313,26 +4341,37 @@
         return CLASS_SKILLS[stored] ? stored : null;
     }
     async function detectPlayerClass(){
-        try{
-            const res = await fetch(BASE + '/classes.php', { credentials:'same-origin' });
-            if(!res.ok) throw new Error('HTTP ' + res.status);
-            const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
-            const pill = doc.querySelector('.section-classes-pill');
-            if(!pill) throw new Error('class pill not found');
-            const text = pill.textContent.toLowerCase();
-            let detected = null;
-            if(text.includes('warrior')) detected = 'warrior';
-            else if(text.includes('cleric')) detected = 'cleric';
-            else if(text.includes('hunter')) detected = 'hunter';
-            else if(text.includes('mage'))   detected = 'mage';
-            if(!detected) throw new Error('unknown class text: ' + text.slice(0,60));
-            playerClass = detected;
-            localStorage.setItem(CLASS_KEY, playerClass);
-            const cs = getActiveClassSkill(playerClass) || CLASS_SKILLS[playerClass];
-            log(`🧙 Class detected: <b style="color:#C39BFF">${playerClass}</b> → ${cs.label}`, 'skill');
-            updateClassLabel();
-        } catch(e){
-            log(`⚠️ class detection failed: ${e.message}`);
+        for(let attempt = 0; attempt < 2; attempt++){
+            try{
+                const res = await fetch(BASE + '/classes.php', { credentials:'same-origin', cache:'no-store' });
+                if(!res.ok) throw new Error('HTTP ' + res.status);
+                const html = await res.text();
+                const doc = new DOMParser().parseFromString(html, 'text/html');
+                const pill = doc.querySelector('.section-classes-pill, .current-class, .active-class, [class*="class-pill"], [class*="selected-class"]');
+                let text = pill ? pill.textContent.toLowerCase() : '';
+                if(!text){
+                    const cm = html.match(/current\s+class[^a-z]{0,40}(warrior|cleric|hunter|mage)/i);
+                    if(cm) text = cm[1].toLowerCase();
+                }
+                if(!text) throw new Error('class pill not found');
+                let detected = null;
+                if(text.includes('warrior')) detected = 'warrior';
+                else if(text.includes('cleric')) detected = 'cleric';
+                else if(text.includes('hunter')) detected = 'hunter';
+                else if(text.includes('mage'))   detected = 'mage';
+                if(!detected) throw new Error('unknown class text: ' + text.slice(0,60));
+                playerClass = detected;
+                localStorage.setItem(CLASS_KEY, playerClass);
+                const cs = getActiveClassSkill(playerClass) || CLASS_SKILLS[playerClass];
+                log(`🧙 Class detected: <b style="color:#C39BFF">${playerClass}</b> → ${cs.label}`, 'skill');
+                updateClassLabel();
+                return;
+            } catch(e){
+                if(attempt === 0){ await sleep(1000); continue; }
+                const saved = localStorage.getItem(CLASS_KEY);
+                if(saved && CLASS_SKILLS[saved] && !playerClass){ playerClass = saved; updateClassLabel(); }
+                log(`⚠️ class detection failed: ${e.message}${playerClass ? ` (keeping ${playerClass})` : ''}`);
+            }
         }
     }
 
@@ -14458,6 +14497,7 @@
 
 (() => {
   'use strict';
+  if (typeof window.__rahikIsGamePage === 'function' && !window.__rahikIsGamePage()) return;
   if (window.__vmlLoaded) return;
   window.__vmlLoaded = true;
 
@@ -15742,6 +15782,7 @@
 
 (function () {
   'use strict';
+  if (typeof window.__rahikIsGamePage === 'function' && !window.__rahikIsGamePage()) return;
   if (window.__vlxLoaded) return;          // never run twice
   window.__vlxLoaded = true;
 
@@ -16190,12 +16231,13 @@
     return t.value.trim();
   }
   function parseProfile(text) {
-    const h = /<h1>([\s\S]*?)<\/h1>/i.exec(text);
+    const h = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(text);
     if (!h) return null;
-    const after = text.slice(h.index + h[0].length, h.index + h[0].length + 800);
-    const l = /Level\s+([\d,]+)/i.exec(after);
+    const after = text.slice(h.index + h[0].length, h.index + h[0].length + 1200);
+    const l = /Level\s*[:.]?\s*([\d,]+)/i.exec(after);
     if (!l) return null;
-    return { name: decodeHtml(h[1]), level: parseInt(l[1].replace(/,/g, ''), 10) };
+    const cleanName = decodeHtml(h[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    return cleanName ? { name: cleanName, level: parseInt(l[1].replace(/,/g, ''), 10) } : null;
   }
   function unknownOnPage() {
     const ids = new Set();
