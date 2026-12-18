@@ -1,23 +1,25 @@
 // ==UserScript==
 // @name         Rahik's DMG Boss Script
 // @namespace    rahiks-dmg-boss-script
-// @version      2.15.18
+// @version      2.15.19
 // @description  Boss damage automation for demonicscans.org: damage caps, phases, loot, gear/crystal switching, built-in Mob Looter and Player Level Tags. Icon docks into the game's quick-action column.
 // @author       Rahik
 // @match        *://demonicscans.org/*
 // @match        *://www.demonicscans.org/*
-// @exclude      *://*demonicscans.org/
-// @exclude      *://*demonicscans.org/index.php*
-// @exclude      *://*demonicscans.org/manga*
-// @exclude      *://*demonicscans.org/title*
-// @exclude      *://*demonicscans.org/chapter*
-// @exclude      *://*demonicscans.org/read*
-// @exclude      *://*demonicscans.org/search*
-// @exclude      *://*demonicscans.org/genre*
-// @exclude      *://*demonicscans.org/latest*
-// @exclude      *://*demonicscans.org/updates*
-// @exclude      *://*demonicscans.org/login*
-// @exclude      *://*demonicscans.org/register*
+// @match        https://veyragame.com/*
+// @match        https://www.veyragame.com/*
+// @exclude      *://*/
+// @exclude      *://*/index.php*
+// @exclude      *://*/manga*
+// @exclude      *://*/title*
+// @exclude      *://*/chapter*
+// @exclude      *://*/read*
+// @exclude      *://*/search*
+// @exclude      *://*/genre*
+// @exclude      *://*/latest*
+// @exclude      *://*/updates*
+// @exclude      *://*/login*
+// @exclude      *://*/register*
 // @updateURL    https://raw.githubusercontent.com/bangladeshirafi-blip/boss-hunt/main/Rahiks-DMG-Boss-Script.user.js
 // @downloadURL  https://raw.githubusercontent.com/bangladeshirafi-blip/boss-hunt/main/Rahiks-DMG-Boss-Script.user.js
 // @grant        none
@@ -59,12 +61,14 @@
     // ══════════════════════════════════════════════════════════
     // VERSION
     // ══════════════════════════════════════════════════════════
-    const SCRIPT_VERSION = '2.15.17';
+    const SCRIPT_VERSION = '2.15.19';
 
     // ══════════════════════════════════════════════════════════
     // ENDPOINTS
     // ══════════════════════════════════════════════════════════
-    const BASE              = 'https://demonicscans.org';
+    // v2.15.19 - SAME-ORIGIN BASE: the game is also served from veyragame.com. A hardcoded demonicscans.org BASE made every
+    // fetch cross-origin from veyragame.com ("Failed to fetch"). Use the page's own origin on either site (www or not).
+    const BASE              = /(^|\.)(demonicscans\.org|veyragame\.com)$/i.test(location.hostname) ? location.origin : 'https://demonicscans.org';
     const WAVE_PAGE_URL     = `${BASE}/active_wave.php`;
     const WAVE_JOIN_URL     = `${BASE}/user_join_battle.php`;
     const DAMAGE_URL        = `${BASE}/damage.php`;
