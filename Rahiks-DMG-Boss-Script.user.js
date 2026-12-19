@@ -1,25 +1,37 @@
 // ==UserScript==
 // @name         Rahik's DMG Boss Script
 // @namespace    rahiks-dmg-boss-script
-// @version      2.15.19
+// @version      2.15.18
 // @description  Boss damage automation for demonicscans.org: damage caps, phases, loot, gear/crystal switching, built-in Mob Looter and Player Level Tags. Icon docks into the game's quick-action column.
 // @author       Rahik
-// @match        *://demonicscans.org/*
-// @match        *://www.demonicscans.org/*
-// @match        https://veyragame.com/*
-// @match        https://www.veyragame.com/*
-// @exclude      *://*/
-// @exclude      *://*/index.php*
-// @exclude      *://*/manga*
-// @exclude      *://*/title*
-// @exclude      *://*/chapter*
-// @exclude      *://*/read*
-// @exclude      *://*/search*
-// @exclude      *://*/genre*
-// @exclude      *://*/latest*
-// @exclude      *://*/updates*
-// @exclude      *://*/login*
-// @exclude      *://*/register*
+// @match        https://demonicscans.org/*
+// @match        https://www.demonicscans.org/*
+// @match        http://demonicscans.org/*
+// @match        http://www.demonicscans.org/*
+// @exclude      *://demonicscans.org/
+// @exclude      *://www.demonicscans.org/
+// @exclude      *://demonicscans.org/index.php*
+// @exclude      *://www.demonicscans.org/index.php*
+// @exclude      *://demonicscans.org/manga*
+// @exclude      *://www.demonicscans.org/manga*
+// @exclude      *://demonicscans.org/title*
+// @exclude      *://www.demonicscans.org/title*
+// @exclude      *://demonicscans.org/chapter*
+// @exclude      *://www.demonicscans.org/chapter*
+// @exclude      *://demonicscans.org/read*
+// @exclude      *://www.demonicscans.org/read*
+// @exclude      *://demonicscans.org/search*
+// @exclude      *://www.demonicscans.org/search*
+// @exclude      *://demonicscans.org/genre*
+// @exclude      *://www.demonicscans.org/genre*
+// @exclude      *://demonicscans.org/latest*
+// @exclude      *://www.demonicscans.org/latest*
+// @exclude      *://demonicscans.org/updates*
+// @exclude      *://www.demonicscans.org/updates*
+// @exclude      *://demonicscans.org/login*
+// @exclude      *://www.demonicscans.org/login*
+// @exclude      *://demonicscans.org/register*
+// @exclude      *://www.demonicscans.org/register*
 // @updateURL    https://raw.githubusercontent.com/bangladeshirafi-blip/boss-hunt/main/Rahiks-DMG-Boss-Script.user.js
 // @downloadURL  https://raw.githubusercontent.com/bangladeshirafi-blip/boss-hunt/main/Rahiks-DMG-Boss-Script.user.js
 // @grant        none
@@ -61,14 +73,12 @@
     // ══════════════════════════════════════════════════════════
     // VERSION
     // ══════════════════════════════════════════════════════════
-    const SCRIPT_VERSION = '2.15.19';
+    const SCRIPT_VERSION = '2.15.18';
 
     // ══════════════════════════════════════════════════════════
     // ENDPOINTS
     // ══════════════════════════════════════════════════════════
-    // v2.15.19 - SAME-ORIGIN BASE: the game is also served from veyragame.com. A hardcoded demonicscans.org BASE made every
-    // fetch cross-origin from veyragame.com ("Failed to fetch"). Use the page's own origin on either site (www or not).
-    const BASE              = /(^|\.)(demonicscans\.org|veyragame\.com)$/i.test(location.hostname) ? location.origin : 'https://demonicscans.org';
+    const BASE              = 'https://demonicscans.org';
     const WAVE_PAGE_URL     = `${BASE}/active_wave.php`;
     const WAVE_JOIN_URL     = `${BASE}/user_join_battle.php`;
     const DAMAGE_URL        = `${BASE}/damage.php`;
@@ -11030,8 +11040,11 @@
     // This module only touches the icon's position/size/style. No bot logic.
     // ══════════════════════════════════════════════════════════
     const DOCK_ENABLED      = true;                      // set false to always use the old floating FAB
-    const DOCK_ANCHOR_ID    = 'openQuickSetDrawerBtn';   // from Enrico's alignButtonToAnchor()
-    const DOCK_STACK_AFTER  = ['veyra-quest-btn'];       // Enrico's launcher id (setupUI); stack above these
+    // v2.15.18 - dock directly above the game's Potions button (#openBattleDrawerBtn) so other scripts moving
+    // #openQuickSetDrawerBtn don't pull our icon away; falls back to #openQuickSetDrawerBtn if missing.
+    const DOCK_ANCHOR_IDS   = ['openBattleDrawerBtn', 'openQuickSetDrawerBtn'];
+    const DOCK_ANCHOR_ID    = DOCK_ANCHOR_IDS[0];
+    const DOCK_STACK_AFTER  = ['veyra-quest-btn'];       // stack above any other launcher already in this slot
     const DOCK_GAP_PX       = 8;                         // Enrico's ANCHOR_GAP_PX
     const DOCK_POLL_MS      = 1500;
     const DOCK_MIN_GAP_MS   = 400;                       // throttle for observer-triggered checks
@@ -11140,9 +11153,13 @@
 
         function check(){
             if(!fab || !fab.isConnected) return;         // FAB gone: the self-heal remount will attach() again
-            const anchor = document.getElementById(DOCK_ANCHOR_ID);
-            const ar = visibleRect(anchor);
-            if(!anchor || !ar){ undock(anchor ? 'game button hidden' : 'game button not in the page'); return; }
+            let anchor = null, ar = null;
+            for(const id of DOCK_ANCHOR_IDS){
+                const el = document.getElementById(id);
+                const r = visibleRect(el);
+                if(el && r){ anchor = el; ar = r; break; }
+            }
+            if(!anchor || !ar){ undock('game button not visible in the page'); return; }
             watch(anchor);
             apply(anchor, ar);
         }
