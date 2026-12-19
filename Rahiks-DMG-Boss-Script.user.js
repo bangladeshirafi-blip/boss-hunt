@@ -1,37 +1,25 @@
 // ==UserScript==
 // @name         Rahik's DMG Boss Script
 // @namespace    rahiks-dmg-boss-script
-// @version      2.15.18
+// @version      2.15.20
 // @description  Boss damage automation for demonicscans.org: damage caps, phases, loot, gear/crystal switching, built-in Mob Looter and Player Level Tags. Icon docks into the game's quick-action column.
 // @author       Rahik
-// @match        https://demonicscans.org/*
-// @match        https://www.demonicscans.org/*
-// @match        http://demonicscans.org/*
-// @match        http://www.demonicscans.org/*
-// @exclude      *://demonicscans.org/
-// @exclude      *://www.demonicscans.org/
-// @exclude      *://demonicscans.org/index.php*
-// @exclude      *://www.demonicscans.org/index.php*
-// @exclude      *://demonicscans.org/manga*
-// @exclude      *://www.demonicscans.org/manga*
-// @exclude      *://demonicscans.org/title*
-// @exclude      *://www.demonicscans.org/title*
-// @exclude      *://demonicscans.org/chapter*
-// @exclude      *://www.demonicscans.org/chapter*
-// @exclude      *://demonicscans.org/read*
-// @exclude      *://www.demonicscans.org/read*
-// @exclude      *://demonicscans.org/search*
-// @exclude      *://www.demonicscans.org/search*
-// @exclude      *://demonicscans.org/genre*
-// @exclude      *://www.demonicscans.org/genre*
-// @exclude      *://demonicscans.org/latest*
-// @exclude      *://www.demonicscans.org/latest*
-// @exclude      *://demonicscans.org/updates*
-// @exclude      *://www.demonicscans.org/updates*
-// @exclude      *://demonicscans.org/login*
-// @exclude      *://www.demonicscans.org/login*
-// @exclude      *://demonicscans.org/register*
-// @exclude      *://www.demonicscans.org/register*
+// @match        *://demonicscans.org/*
+// @match        *://www.demonicscans.org/*
+// @match        https://veyragame.com/*
+// @match        https://www.veyragame.com/*
+// @exclude      *://*/
+// @exclude      *://*/index.php*
+// @exclude      *://*/manga*
+// @exclude      *://*/title*
+// @exclude      *://*/chapter*
+// @exclude      *://*/read*
+// @exclude      *://*/search*
+// @exclude      *://*/genre*
+// @exclude      *://*/latest*
+// @exclude      *://*/updates*
+// @exclude      *://*/login*
+// @exclude      *://*/register*
 // @updateURL    https://raw.githubusercontent.com/bangladeshirafi-blip/boss-hunt/main/Rahiks-DMG-Boss-Script.user.js
 // @downloadURL  https://raw.githubusercontent.com/bangladeshirafi-blip/boss-hunt/main/Rahiks-DMG-Boss-Script.user.js
 // @grant        none
@@ -73,12 +61,14 @@
     // ══════════════════════════════════════════════════════════
     // VERSION
     // ══════════════════════════════════════════════════════════
-    const SCRIPT_VERSION = '2.15.18';
+    const SCRIPT_VERSION = '2.15.20';
 
     // ══════════════════════════════════════════════════════════
     // ENDPOINTS
     // ══════════════════════════════════════════════════════════
-    const BASE              = 'https://demonicscans.org';
+    // v2.15.19 - SAME-ORIGIN BASE: the game is also served from veyragame.com. A hardcoded demonicscans.org BASE made every
+    // fetch cross-origin from veyragame.com ("Failed to fetch"). Use the page's own origin on either site (www or not).
+    const BASE              = /(^|\.)(demonicscans\.org|veyragame\.com)$/i.test(location.hostname) ? location.origin : 'https://demonicscans.org';
     const WAVE_PAGE_URL     = `${BASE}/active_wave.php`;
     const WAVE_JOIN_URL     = `${BASE}/user_join_battle.php`;
     const DAMAGE_URL        = `${BASE}/damage.php`;
@@ -11040,7 +11030,7 @@
     // This module only touches the icon's position/size/style. No bot logic.
     // ══════════════════════════════════════════════════════════
     const DOCK_ENABLED      = true;                      // set false to always use the old floating FAB
-    // v2.15.18 - dock directly above the game's Potions button (#openBattleDrawerBtn) so other scripts moving
+    // v2.15.20 - dock directly above the game's Potions button (#openBattleDrawerBtn) so other scripts moving
     // #openQuickSetDrawerBtn don't pull our icon away; falls back to #openQuickSetDrawerBtn if missing.
     const DOCK_ANCHOR_IDS   = ['openBattleDrawerBtn', 'openQuickSetDrawerBtn'];
     const DOCK_ANCHOR_ID    = DOCK_ANCHOR_IDS[0];
